@@ -1,0 +1,180 @@
+%YAML 1.2
+---
+schema: 1
+downstream:
+  remote: origin
+  branch: downstream
+  recovery_tag_prefix: forkctl/recovery
+  publish: append
+upstream:
+  remote: upstream
+  url: https://github.com/bourumir-wyngs/serde-saphyr.git
+  fetch_ref: refs/heads/master
+base:
+  target:
+    kind: tag
+    selector: refs/tags/2.1.1
+    commit: 07bfc26a3733c29deb735b88cd18f87074bdf267
+  canonical: 07bfc26a3733c29deb735b88cd18f87074bdf267
+  stack: 07bfc26a3733c29deb735b88cd18f87074bdf267
+documents:
+  ledger: PATCHES.md
+  exports: patches/downstream
+bookkeeping_patch: fork-tooling
+patches:
+  - name: match-borrow-error-variant
+    kind: source
+    purpose: >-
+      Recognize the error that the &str visitor returns for an owned string by its
+      variant and expected text instead of its Display text. Display runs the snippet
+      renderer, so the text test linked annotate-snippets into every binary that derives a
+      struct with string keys.
+    upstream_status: not-submitted
+    drop_when: Upstream serde-saphyr deserialize_str stops calling Display on a visitor error.
+    scope:
+      - src/de/deserializer.rs
+      - tests/borrowed_str_error_variant.rs
+  - name: plain-alias-error-message
+    kind: source
+    purpose: >-
+      Fill the deprecated AliasError msg field from the plain message path instead of
+      Display. Display runs the snippet renderer, so the to_string call linked
+      annotate-snippets into every binary that deserializes YAML with aliases.
+    upstream_status: not-submitted
+    drop_when: >-
+      Upstream serde-saphyr stops calling Display when it wraps an error in
+      AliasError.
+    scope:
+      - src/de/events.rs
+      - src/de/error.rs
+      - tests/alias_error_plain_message.rs
+  - name: tagged-plain-value
+    kind: source
+    purpose: "Tagged<T> captures a node's tag and then gives T the node without it, so an untagged enum or any Content-buffered type reads the plain value. Without it, Serde's Content buffer sees the tag again and reads the node as a one-key map {tag: value}."
+    upstream_status: not-submitted
+    drop_when: >-
+      Upstream serde-saphyr gives the inner value of Tagged<T> the node without the
+      synthetic tag map.
+    scope:
+      - src/de/**
+      - tests/**
+  - name: located-reader
+    kind: source
+    purpose: "A public reader that returns one YAML document as located nodes instead of a serde value: each node carries its definition and alias locations, a byte span over the input, its tag and its processed scalar text. It reads through the pipeline from_str_with_options uses, so the budget, alias replay limits, duplicate key policy and multiple document refusal keep one home."
+    upstream_status: not-submitted
+    drop_when: Upstream serde-saphyr offers a located node reader with the same checks.
+    scope:
+      - src/de/**
+      - src/lib.rs
+      - tests/**
+  - name: public-scalars
+    kind: source
+    purpose: "Make the YAML 1.2 scalar rules the deserializer applies callable by users of the located reader: whether a scalar is null, its bool, its integer at a named width, its float, and what deserialize_any would visit. The deserializer calls the same functions, so the rules keep one home."
+    upstream_status: not-submitted
+    drop_when: Upstream serde-saphyr exposes its scalar resolution.
+    scope:
+      - src/parse_scalars.rs
+      - src/lib.rs
+      - src/de/**
+      - tests/**
+  - name: optional-snippets
+    kind: source
+    purpose: >-
+      Gate annotate-snippets behind an optional snippets Cargo feature (on by
+      default, not implied by deserialize) so minimal consumers avoid linking
+      annotate-snippets, anstyle, and unicode-width while Error::Display, RenderOptions, and miette
+      keep working.
+    upstream_status: not-submitted
+    drop_when: Upstream serde-saphyr gates annotate-snippets behind an optional feature.
+    scope:
+      - Cargo.toml
+      - src/de/error.rs
+      - src/de/snippet.rs
+      - tests/**
+  - name: optional-reader-encoding
+    kind: source
+    purpose: >-
+      Gate encoding_rs_io behind an optional encoding Cargo feature (included in
+      default and include_fs, not implied by deserialize) so UTF-8 string and reader
+      consumers avoid pulling encoding_rs tables while UTF-8 BOM stripping and clear
+      non-UTF-8 BOM errors still work.
+    upstream_status: not-submitted
+    drop_when: Upstream serde-saphyr gates encoding_rs_io behind an optional feature.
+    scope:
+      - Cargo.toml
+      - src/de/buffered_input.rs
+      - tests/**
+  - name: drop-num-traits
+    kind: source
+    purpose: >-
+      Replace internal num_traits::Float and FloatCore bounds with a tiny private
+      YamlFloat trait for f32 and f64, eliminating num-traits and its autocfg build script
+      with zero public API changes.
+    upstream_status: not-submitted
+    drop_when: Upstream serde-saphyr removes the num-traits dependency.
+    scope:
+      - Cargo.toml
+      - src/parse_scalars.rs
+      - src/ser/zmij_format.rs
+  - name: newtype-max-depth
+    kind: source
+    purpose: "Backport upstream #282 and #283 (commits 1314049 and fd80860): charge newtype structs against max_depth and record deserializer depth breaches in BudgetReport."
+    upstream_status: accepted
+    drop_when: Rebase onto upstream serde-saphyr 3.0.0.
+    scope:
+      - src/de/budget.rs
+      - src/de/deserializer.rs
+      - src/de/error.rs
+      - src/de/live_events.rs
+      - src/de/with_deserializer.rs
+      - tests/newtype_depth.rs
+  - name: deserialize-any-128bit-integers
+    kind: source
+    purpose: "Backport upstream #286 (commit 6bca1de): prevent deserialize_any from silently rounding plain integers that fit in i128 or u128 through f64, visiting visit_i128/visit_u128 instead."
+    upstream_status: accepted
+    drop_when: Rebase onto upstream serde-saphyr 3.0.0.
+    scope:
+      - src/de/deserializer.rs
+      - src/de/scalars.rs
+      - tests/large_integer_inference.rs
+  - name: missing-field-mapping-start
+    kind: source
+    purpose: "Backport upstream #296 and #299 (commits 331974b and 9e2a54f): report missing struct fields at the start of their mapping and scope Serde error locations to the YAML document."
+    upstream_status: accepted
+    drop_when: Rebase onto upstream serde-saphyr 3.0.0.
+    scope:
+      - src/de/deserializer.rs
+      - src/de/error.rs
+      - src/de/with_deserializer.rs
+      - tests/issue_292_missing_field_location.rs
+  - name: fork-tooling
+    kind: tooling
+    purpose: >-
+      Own fork policy, generated evidence, CI, and the crates.io release as
+      vsh-serde-saphyr with the library name serde_saphyr.
+    upstream_status: "inappropriate: downstream-only fork maintenance"
+    drop_when: The downstream fork is retired.
+    scope:
+      - patches/fork.yaml
+      - PATCHES.md
+      - patches/downstream/**
+      - mise.toml
+      - mise.*.toml
+      - mise*.lock
+      - Cargo.toml
+      - Cargo.lock
+      - fuzz/Cargo.toml
+      - fuzz/Cargo.lock
+      - .ctl/**
+      - .changeset/**
+      - FORK-CHANGELOG.md
+      - .github/workflows/fork-*.yml
+      - tests/compile_macro_feature_gates.rs
+      - LICENSE-MIT
+      - NOTICE
+disabled_patches: []
+history: []
+contracts:
+  allow_base:
+    - tests/uppercase_radix_inference.rs
+  required_text: []

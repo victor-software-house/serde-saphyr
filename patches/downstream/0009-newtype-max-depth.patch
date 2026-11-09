@@ -1,0 +1,312 @@
+newtype-max-depth
+
+From: Victor Araújo <victor@victor-software-house.com>
+
+Downstream-Reason: Backport upstream #282 and #283 (commits 1314049 and fd80860): charge newtype structs against max_depth and record deserializer depth breaches in BudgetReport.
+Upstream-Status: accepted
+Drop-When: Rebase onto upstream serde-saphyr 3.0.0.
+---
+ src/de/budget.rs            |   20 ++++-
+ src/de/deserializer.rs      |   12 +++
+ src/de/error.rs             |    8 ++
+ src/de/live_events.rs       |    9 ++
+ src/de/with_deserializer.rs |    5 +
+ tests/newtype_depth.rs      |  158 +++++++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 206 insertions(+), 6 deletions(-)
+ create mode 100644 tests/newtype_depth.rs
+
+diff --git a/src/de/budget.rs b/src/de/budget.rs
+index 6af5ee2bbaed288489c36e66247bf4982cdea228..9fe94b7f1359b8a84175e8d8cf5f45025a9cfade 100644
+--- a/src/de/budget.rs
++++ b/src/de/budget.rs
+@@ -210,7 +210,12 @@ pub struct Budget {
+         serde(default = "default_max_total_property_interpolation_work")
+     )]
+     pub max_total_property_interpolation_work: usize,
+-    /// Maximum structural nesting depth (sequences + mappings).
++    /// Maximum nesting depth.
++    ///
++    /// The parser counts nested sequences and mappings. Deserialization counts the
++    /// sequences and mappings it enters, including those reached through aliases, and
++    /// charges each newtype struct one level, since a newtype reads no YAML event.
++    /// Either count above this limit fails with [`BudgetBreach::Depth`].
+     ///
+     /// This also raises the parser's block-collection nesting limit as needed.
+     /// The separate [`Self::flow_nesting_limit`] remains an independent cap on
+@@ -351,9 +356,11 @@ pub enum BudgetBreach {
+         anchors: usize,
+     },
+ 
+-    /// The structural nesting depth exceeded [`Budget::max_depth`].
++    /// The nesting depth exceeded [`Budget::max_depth`].
+     ///
+-    /// Depth counts nested `SequenceStart` and `MappingStart` events.
++    /// The parser counts nested `SequenceStart` and `MappingStart` events. Deserialization
++    /// also charges each newtype struct one level, so a newtype-heavy type can breach
++    /// this limit while the collection nesting stays within it.
+     Depth {
+         /// Maximum depth reached when the breach occurred.
+         depth: usize,
+@@ -486,7 +493,11 @@ pub struct BudgetReport {
+     /// Total number of nodes encountered (scalars + sequence starts + mapping starts).
+     pub nodes: usize,
+ 
+-    /// Maximum structural nesting depth reached at any point in the stream.
++    /// Maximum collection nesting depth (sequences + mappings) the parser reached.
++    ///
++    /// Levels counted only during deserialization (newtype structs, alias expansion)
++    /// are not included, but a depth breach they cause is still recorded in
++    /// [`Self::breached`].
+     pub max_depth: usize,
+ 
+     /// Sum of bytes across all scalar values (`Scalar.value.len()`), saturating on overflow.
+@@ -737,7 +748,6 @@ impl BudgetEnforcer {
+     }
+ 
+     /// Record a breach detected by a deserialization stage that shares this budget.
+-    #[cfg(feature = "properties")]
+     pub(crate) fn record_external_breach(&mut self, breach: BudgetBreach) {
+         if self.report.breached.is_none() {
+             self.report.breached = Some(breach);
+diff --git a/src/de/deserializer.rs b/src/de/deserializer.rs
+index 0405178c2a388385c4d3d58b1c811a579635ba04..f1c912fb2f9d93527672a238687f1e3fbb5904f8 100644
+--- a/src/de/deserializer.rs
++++ b/src/de/deserializer.rs
+@@ -1434,7 +1434,17 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
+                     visitor.visit_newtype_struct(self)
+                 })
+             }
+-            _ => visitor.visit_newtype_struct(self),
++            _ => {
++                // A newtype consumes no event, so `Newtype(Option<Box<Newtype>>)` re-reads
++                // the same node forever. Count it against the depth budget, as serde_yaml
++                // charged `remaining_depth` for every newtype struct.
++                let location = match self.ev.peek()? {
++                    Some(ev) => ev.location(),
++                    None => self.ev.last_location(),
++                };
++                self.cfg = self.cfg.enter_container(location)?;
++                visitor.visit_newtype_struct(self)
++            }
+         }
+     }
+ 
+diff --git a/src/de/error.rs b/src/de/error.rs
+index df91107a8dfaaff3e843fe82c9c147c101519fca..4c9eaece648a1fc81fd5365acccb170f726e3913 100644
+--- a/src/de/error.rs
++++ b/src/de/error.rs
+@@ -1514,6 +1514,14 @@ impl Error {
+         )
+     }
+ 
++    /// The budget breach behind this error, including through alias or snippet wrappers.
++    pub(crate) fn budget_breach(&self) -> Option<&BudgetBreach> {
++        match original_error(self) {
++            Error::Budget { breach, .. } => Some(breach),
++            _ => None,
++        }
++    }
++
+     /// Render this error using the built-in developer formatter.
+     ///
+     /// This is the deferred-rendering entrypoint. It is equivalent to `Display`/`to_string()`
+diff --git a/src/de/live_events.rs b/src/de/live_events.rs
+index 709804d250611cac7222cf91a64331827185a012..3453d8d475ab532fdab2b040945bc68a79802ab1 100644
+--- a/src/de/live_events.rs
++++ b/src/de/live_events.rs
+@@ -1535,6 +1535,15 @@ impl<'a> LiveEvents<'a> {
+         Ok(())
+     }
+ 
++    /// Record a breach found while deserializing (for example a newtype or alias-expanded
++    /// level the parser never counts), so the report and later documents see it.
++    #[cold]
++    pub(crate) fn record_budget_breach(&mut self, breach: crate::budget::BudgetBreach) {
++        if let Some(budget) = self.budget.as_mut() {
++            budget.record_external_breach(breach);
++        }
++    }
++
+     /// Finalize the stream: flush and report budget breaches, if any.
+     ///
+     /// Should be called after parsing completes to surface any delayed
+diff --git a/src/de/with_deserializer.rs b/src/de/with_deserializer.rs
+index 186be238d07f2c981be947b13cf701417cb2b291..e8f85394fb3f97f67e60ed107e28ee66986b4111 100644
+--- a/src/de/with_deserializer.rs
++++ b/src/de/with_deserializer.rs
+@@ -25,6 +25,11 @@ where
+             Ok(v)
+         }
+         Err(e) => {
++            // Depth charged by the deserializer (newtypes, alias expansion, replayed nodes)
++            // is never seen by the parser; record it so the budget report shows it.
++            if let Some(breach) = e.budget_breach() {
++                src.record_budget_breach(breach.clone());
++            }
+             if src.synthesized_null_emitted() && synthesized_null_should_be_eof(&e) {
+                 // If the only thing in the input was an empty document (synthetic null),
+                 // surface this as an EOF error to preserve expected error semantics
+diff --git a/tests/newtype_depth.rs b/tests/newtype_depth.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1a85029d6b4fff629663d666debe93c8b11bdd28
+--- /dev/null
++++ b/tests/newtype_depth.rs
+@@ -0,0 +1,158 @@
++#![cfg(feature = "deserialize")]
++
++use serde::Deserialize;
++use serde_saphyr::Error;
++use serde_saphyr::budget::BudgetBreach;
++
++/// A newtype that holds itself: each level is a newtype struct, which reads no YAML event.
++#[derive(Debug, Deserialize)]
++struct Chain(#[allow(dead_code)] Option<Box<Chain>>);
++
++#[derive(Debug, Deserialize, PartialEq)]
++struct Inner(u32);
++
++#[derive(Debug, Deserialize, PartialEq)]
++struct Outer(Inner);
++
++fn with_max_depth(max_depth: usize) -> serde_saphyr::Options {
++    serde_saphyr::options! {
++        budget: serde_saphyr::budget! {
++            max_depth: max_depth,
++        },
++    }
++}
++
++fn depth_breach(mut err: &Error) -> Option<usize> {
++    while let Error::WithSnippet { error, .. } | Error::AliasError { error, .. } = err {
++        err = error;
++    }
++    match err {
++        Error::Budget {
++            breach: BudgetBreach::Depth { depth },
++            ..
++        } => Some(*depth),
++        _ => None,
++    }
++}
++
++#[test]
++fn a_self_nesting_newtype_stops_at_max_depth() {
++    // Without a depth charge this re-enters the same `[]` node until the stack overflows.
++    let err = serde_saphyr::from_str::<Chain>("[]").unwrap_err();
++    assert!(
++        depth_breach(&err).is_some(),
++        "want a depth budget error, got {err:?}"
++    );
++
++    let err =
++        serde_saphyr::from_str_with_options::<Chain>("&a [*a]", with_max_depth(16)).unwrap_err();
++    assert_eq!(depth_breach(&err), Some(17), "got {err:?}");
++}
++
++#[test]
++fn nested_newtypes_within_max_depth_still_parse() {
++    let value: Outer = serde_saphyr::from_str_with_options("7", with_max_depth(2)).unwrap();
++    assert_eq!(value, Outer(Inner(7)));
++
++    let err = serde_saphyr::from_str_with_options::<Outer>("7", with_max_depth(1)).unwrap_err();
++    assert_eq!(depth_breach(&err), Some(2), "got {err:?}");
++}
++
++/// Deserialize `yaml` as `T` with a budget-report callback; return the error's depth
++/// and the breach the report recorded.
++fn depth_breach_and_report<T: serde::de::DeserializeOwned>(
++    yaml: &str,
++    max_depth: usize,
++) -> (Option<usize>, Option<BudgetBreach>) {
++    let observed = std::rc::Rc::new(std::cell::RefCell::new(None));
++    let observed_by_callback = std::rc::Rc::clone(&observed);
++    let options = with_max_depth(max_depth).with_budget_report(move |report| {
++        *observed_by_callback.borrow_mut() = report.breached;
++    });
++
++    let err = match serde_saphyr::from_str_with_options::<T>(yaml, options) {
++        Ok(_) => panic!("expected a depth budget error"),
++        Err(err) => err,
++    };
++    let reported = observed.borrow_mut().take();
++    (depth_breach(&err), reported)
++}
++
++/// The newtype level that the parser never counts.
++#[derive(Debug, Deserialize)]
++struct W(#[allow(dead_code)] Vec<u8>);
++
++#[derive(Debug, Deserialize)]
++struct W2(#[allow(dead_code)] W);
++
++#[derive(Debug, Deserialize)]
++struct Item {
++    #[allow(dead_code)]
++    v: W2,
++}
++
++#[derive(Debug, Deserialize)]
++struct Doc {
++    #[allow(dead_code)]
++    item: Item,
++}
++
++#[test]
++fn newtype_depth_breach_is_in_budget_report() {
++    let (depth, reported) = depth_breach_and_report::<Outer>("7", 1);
++    assert_eq!(depth, Some(2));
++    assert!(
++        matches!(reported, Some(BudgetBreach::Depth { depth: 2 })),
++        "got {reported:?}"
++    );
++}
++
++#[test]
++fn newtype_carried_sequence_depth_breach_is_in_budget_report() {
++    // The parser sees depth 1; the sequence inside `W` is level 2 for the deserializer.
++    let (depth, reported) = depth_breach_and_report::<W>("[1]", 1);
++    assert_eq!(depth, Some(2));
++    assert!(
++        matches!(reported, Some(BudgetBreach::Depth { depth: 2 })),
++        "got {reported:?}"
++    );
++}
++
++#[test]
++fn merged_newtype_depth_breach_is_in_budget_report() {
++    // Doc + Item + W2 + W + Vec reaches deserializer depth 5.
++    // The merged value must still deserialize when that depth is permitted.
++    let yaml = "base: &b {v: [1]}\nitem:\n  <<: *b\n";
++    let doc: Doc = serde_saphyr::from_str_with_options(yaml, with_max_depth(5)).unwrap();
++    assert_eq!(doc.item.v.0.0, vec![1]);
++
++    let (depth, reported) = depth_breach_and_report::<Doc>(yaml, 4);
++    assert_eq!(depth, Some(5));
++    assert!(
++        matches!(reported, Some(BudgetBreach::Depth { depth: 5 })),
++        "got {reported:?}"
++    );
++}
++
++#[test]
++fn streaming_reader_stops_after_a_depth_breach() {
++    // A depth breach is recorded in the budget, so the reader ends instead of
++    // recovering at the next document, as it does for parser-level budget breaches.
++    let mut reader = std::io::Cursor::new(b"7\n---\n8\n".to_vec());
++    let mut iter = serde_saphyr::read_with_options::<_, Outer>(&mut reader, with_max_depth(1));
++
++    let first = iter.next().expect("expected first result");
++    let err = first.expect_err("first document should fail");
++    assert_eq!(depth_breach(&err), Some(2), "got {err:?}");
++    assert!(
++        iter.next().is_none(),
++        "iterator should stop after the depth breach"
++    );
++}
++
++#[test]
++fn sibling_newtypes_do_not_add_up() {
++    let yaml = format!("[{}]", vec!["1"; 100].join(", "));
++    let values: Vec<Inner> = serde_saphyr::from_str_with_options(&yaml, with_max_depth(2)).unwrap();
++    assert_eq!(values.len(), 100);
++}
