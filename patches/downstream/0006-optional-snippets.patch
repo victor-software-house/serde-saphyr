@@ -1,0 +1,1529 @@
+optional-snippets
+
+From: Victor Araújo <victor@victor-software-house.com>
+
+Downstream-Reason: Gate annotate-snippets behind an optional snippets Cargo feature (on by default, not implied by deserialize) so minimal consumers avoid linking annotate-snippets, anstyle, and unicode-width while Error::Display, RenderOptions, and miette keep working.
+Upstream-Status: not-submitted
+Drop-When: Upstream serde-saphyr gates annotate-snippets behind an optional feature.
+---
+ Cargo.toml                             |    9 ++
+ src/de/error.rs                        |   69 ++++++++++++++----
+ src/de/snippet.rs                      |  120 ++++++++++++++++++++++++--------
+ tests/alias_error_issue_199.rs         |   79 ++++++++++++---------
+ tests/alias_use_location.rs            |   20 ++++-
+ tests/basic_tests.rs                   |   20 ++++-
+ tests/deserialize_with.rs              |   22 ++++--
+ tests/invalid_length.rs                |    1 
+ tests/location.rs                      |   12 +++
+ tests/missing_fields.rs                |   20 ++++-
+ tests/optional_snippets.rs             |   31 ++++++++
+ tests/render_line_offset.rs            |   77 ++++++++++++++-------
+ tests/render_source_name.rs            |    9 ++
+ tests/render_to_writer.rs              |    2 -
+ tests/serde_type_errors.rs             |   38 ++++++----
+ tests/snippet_rendering.rs             |    2 -
+ tests/terminal_escape_seq_filtering.rs |   32 ++++++---
+ tests/test_enum_error.rs               |    6 ++
+ tests/test_error_chain.rs              |   10 +--
+ tests/test_include_error_snippet.rs    |    8 ++
+ tests/test_missing_field_reporting.rs  |    3 +
+ tests/test_reader_snippets.rs          |    2 -
+ tests/tuple_excess.rs                  |    6 ++
+ tests/typos.rs                         |    6 ++
+ tests/validation_root_label.rs         |    1 
+ 25 files changed, 434 insertions(+), 171 deletions(-)
+ create mode 100644 tests/optional_snippets.rs
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 6dea8d6c742a671ac8a6de55596814ce0fdedda4..1d900e1c25143b56c81a64901d687449cfca4800 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -34,17 +34,20 @@ miette = { version = "7", optional = true, features = ["fancy"] }
+ validator = { version = ">= 0.11, < 0.22", optional = true, features = ["derive"] }
+ 
+ [features]
+-default = ["serialize", "deserialize", "comments"]
++default = ["serialize", "deserialize", "comments", "snippets"]
+ 
+ # Enables comment capture and emission, including Commented<T> and comment options.
+ # The weak dependency feature keeps serialize-only builds independent of the parser.
+ comments = ["granit-parser?/comments"]
+ 
++# Enables rustc-style annotated source snippet rendering via `annotate-snippets`.
++snippets = ["dep:annotate-snippets"]
++
+ # Enables YAML serialization APIs.
+ serialize = ["dep:base64", "dep:num-traits", "dep:zmij", "dep:nohash-hasher"]
+ 
+ # Enables YAML deserialization APIs.
+-deserialize = ["dep:num-traits", "dep:annotate-snippets", "dep:granit-parser", "dep:smallvec", "dep:encoding_rs_io"]
++deserialize = ["dep:num-traits", "dep:granit-parser", "dep:smallvec", "dep:encoding_rs_io"]
+ 
+ # Enables Serde Serialize/Deserialize impls for serde-saphyr's own configuration,
+ # budget, and report types. Disabled by default to avoid compiling serde_derive.
+@@ -189,7 +192,7 @@ required-features = ["serialize", "deserialize"]
+ 
+ [[example]]
+ name = "render_with_snippet"
+-required-features = ["serialize", "deserialize"]
++required-features = ["serialize", "deserialize", "snippets"]
+ 
+ [[example]]
+ name = "serde_ignored"
+diff --git a/src/de/error.rs b/src/de/error.rs
+index 270505ab5cb066b877ff684c94d4d05860636db8..df91107a8dfaaff3e843fe82c9c147c101519fca 100644
+--- a/src/de/error.rs
++++ b/src/de/error.rs
+@@ -1,5 +1,6 @@
+ use crate::Location;
+ use crate::budget::BudgetBreach;
++#[cfg(feature = "snippets")]
+ use crate::de_snippet::{
+     fmt_snippet_window_offset_or_fallback, snippet_window_frame_prefix_offset,
+ };
+@@ -9,6 +10,8 @@ use crate::location::Locations;
+ use crate::parse_scalars::{
+     parse_int_signed, parse_yaml11_bool, parse_yaml12_float, scalar_is_nullish,
+ };
++#[cfg(all(feature = "snippets", any(feature = "garde", feature = "validator")))]
++use crate::path_map::format_path_with_resolved_leaf;
+ #[cfg(feature = "garde")]
+ use crate::path_map::path_key_from_garde;
+ use crate::properties_redaction::{
+@@ -18,14 +21,15 @@ use crate::tags::SfTag;
+ #[cfg(any(feature = "garde", feature = "validator"))]
+ use crate::{
+     localizer::ExternalMessage,
+-    path_map::{PathKey, PathMap, format_path_with_resolved_leaf},
++    path_map::{PathKey, PathMap},
+ };
++#[cfg(feature = "snippets")]
+ use annotate_snippets::Level;
+ use granit_parser::{ErrorKind, ScalarStyle, ScanError};
+ use serde_core::de::{self};
+ use std::borrow::Cow;
+ use std::cell::Cell;
+-#[cfg(any(feature = "garde", feature = "validator"))]
++#[cfg(all(feature = "snippets", any(feature = "garde", feature = "validator")))]
+ use std::collections::HashSet;
+ use std::fmt;
+ 
+@@ -266,7 +270,10 @@ pub struct RenderOptions<'a> {
+     ///     source_name: Some("article.md"),
+     /// };
+     /// let rendered = err.render_with_options(options);
++    /// # #[cfg(feature = "snippets")]
+     /// assert!(rendered.contains("article.md:10000:1"));
++    /// # #[cfg(not(feature = "snippets"))]
++    /// # assert!(rendered.contains("line 10000, column 1"));
+     /// assert_eq!(err.location().unwrap().line(), 1);
+     /// ```
+     pub line_offset: u64,
+@@ -315,6 +322,7 @@ impl<'a> RenderOptions<'a> {
+ 
+ /// Choose the displayed name using the snippet's source identity, rather than its
+ /// filename: a root and an included source can legitimately have the same name.
++#[cfg(feature = "snippets")]
+ fn display_source_name<'a>(
+     location: Location,
+     recorded_name: &'a str,
+@@ -424,6 +432,7 @@ impl CroppedRegion {
+         }
+     }
+ 
++    #[cfg(feature = "snippets")]
+     fn snippet<'a>(
+         &'a self,
+         crop_radius: usize,
+@@ -442,6 +451,7 @@ impl CroppedRegion {
+         .with_line_offset(options.line_offset)
+     }
+ 
++    #[cfg(feature = "snippets")]
+     fn covers_exact_source(&self, location: &Location) -> bool {
+         if location == &Location::UNKNOWN {
+             return false;
+@@ -450,11 +460,13 @@ impl CroppedRegion {
+         source_id != 0 && self.location.source_id() == source_id && self.covers_line(location)
+     }
+ 
++    #[cfg(feature = "snippets")]
+     fn covers_line(&self, location: &Location) -> bool {
+         let line = location.line as usize;
+         self.start_line <= line && line <= self.end_line
+     }
+ 
++    #[cfg(feature = "snippets")]
+     fn covers(&self, location: &Location) -> bool {
+         if location == &Location::UNKNOWN {
+             return false;
+@@ -1545,7 +1557,10 @@ impl Error {
+     ///     source_name: Some("config.yaml"),
+     /// })?;
+     /// assert!(output.starts_with("invalid configuration: "));
++    /// # #[cfg(feature = "snippets")]
+     /// assert!(output.contains("config.yaml:1:1"));
++    /// # #[cfg(not(feature = "snippets"))]
++    /// # assert!(output.contains("line 1, column 1"));
+     /// # Ok::<(), std::fmt::Error>(())
+     /// ```
+     pub fn render_to<W: fmt::Write + ?Sized>(
+@@ -2093,6 +2108,7 @@ fn fmt_error_plain_with_formatter(
+     Ok(())
+ }
+ 
++#[cfg(feature = "snippets")]
+ fn pick_cropped_region<'a>(
+     regions: &'a [CroppedRegion],
+     location: &Location,
+@@ -2125,6 +2141,7 @@ fn pick_cropped_region<'a>(
+         .or_else(|| regions.first())
+ }
+ 
++#[cfg(feature = "snippets")]
+ fn writeln_anchor_intro(
+     f: &mut fmt::Formatter<'_>,
+     l10n: &dyn Localizer,
+@@ -2180,6 +2197,16 @@ impl fmt::Display for RenderDisplay<'_> {
+     }
+ }
+ 
++#[cfg(not(feature = "snippets"))]
++fn fmt_error_rendered(
++    f: &mut fmt::Formatter<'_>,
++    err: &Error,
++    options: RenderOptions<'_>,
++) -> fmt::Result {
++    fmt_error_plain_with_formatter(f, err, options.formatter, options.line_offset)
++}
++
++#[cfg(feature = "snippets")]
+ fn fmt_error_rendered(
+     f: &mut fmt::Formatter<'_>,
+     err: &Error,
+@@ -2395,7 +2422,7 @@ impl fmt::Debug for Error {
+     }
+ }
+ 
+-#[cfg(any(feature = "garde", feature = "validator"))]
++#[cfg(all(feature = "snippets", any(feature = "garde", feature = "validator")))]
+ fn fmt_validation_error_with_snippets_offset(
+     f: &mut fmt::Formatter<'_>,
+     options: RenderOptions<'_>,
+@@ -2528,7 +2555,7 @@ fn fmt_validation_error_with_snippets_offset(
+     Ok(())
+ }
+ 
+-#[cfg(any(feature = "garde", feature = "validator"))]
++#[cfg(all(feature = "snippets", any(feature = "garde", feature = "validator")))]
+ fn fmt_error_with_snippets_offset(
+     f: &mut fmt::Formatter<'_>,
+     err: &Error,
+@@ -2853,7 +2880,7 @@ mod tests {
+         assert!(!rendered.contains('\n'));
+     }
+ 
+-    #[cfg(any(feature = "garde", feature = "validator"))]
++    #[cfg(all(feature = "snippets", any(feature = "garde", feature = "validator")))]
+     #[rstest::rstest]
+     #[case::reference_only(Location::new(10, 8), Location::UNKNOWN)]
+     #[case::definition_only(Location::UNKNOWN, Location::new(10, 8))]
+@@ -3061,6 +3088,7 @@ mod tests {
+             "{snippet:?}"
+         );
+         assert!(snippet.contains(r"field\n\u{1b}"), "{snippet:?}");
++        #[cfg(feature = "snippets")]
+         assert!(
+             snippet.contains('\n'),
+             "renderer-owned snippet layout should retain newlines: {snippet:?}"
+@@ -3361,6 +3389,7 @@ mod tests {
+             assert_eq!(err.render(), expected);
+             let wrapped = err.with_snippet("base: &b\n  port: eighty\ncopy: *b\n", 64);
+             let rendered = wrapped.render();
++            #[cfg(feature = "snippets")]
+             if defined_location == Location::UNKNOWN {
+                 assert_eq!(rendered, expected);
+             } else {
+@@ -3368,6 +3397,8 @@ mod tests {
+                 assert!(rendered.contains("the error occurred here"), "{rendered}");
+                 assert!(!rendered.contains("included from here"), "{rendered}");
+             }
++            #[cfg(not(feature = "snippets"))]
++            assert_eq!(rendered, expected);
+         }
+     }
+ 
+@@ -3490,18 +3521,21 @@ mod tests {
+             rendered.contains("custom validation failed"),
+             "expected validation message, got: {rendered}"
+         );
+-        assert!(
+-            rendered.contains("for `parent.child.value`"),
+-            "expected original validation path, got: {rendered}"
+-        );
+-        assert!(
+-            rendered.contains("line 1 column 1"),
+-            "expected ancestor location, got: {rendered}"
+-        );
+-        assert!(
+-            rendered.contains("1 | parent:"),
+-            "expected snippet around ancestor path, got: {rendered}"
+-        );
++        #[cfg(feature = "snippets")]
++        {
++            assert!(
++                rendered.contains("for `parent.child.value`"),
++                "expected original validation path, got: {rendered}"
++            );
++            assert!(
++                rendered.contains("line 1 column 1"),
++                "expected ancestor location, got: {rendered}"
++            );
++            assert!(
++                rendered.contains("1 | parent:"),
++                "expected snippet around ancestor path, got: {rendered}"
++            );
++        }
+     }
+ 
+     #[test]
+@@ -3532,6 +3566,7 @@ mod tests {
+         assert!(rendered.contains("CUSTOM: original"));
+     }
+ 
++    #[cfg(feature = "snippets")]
+     #[test]
+     #[allow(deprecated)] // Populates the legacy msg field when constructing an alias error.
+     fn alias_error_dual_snippet_rendering() {
+diff --git a/src/de/snippet.rs b/src/de/snippet.rs
+index 6defa92f49b05ff11efff6d2b1617ea36eb277dd..fddb18b878f02f6f6e3ec2728504a4ba5c57f7c1 100644
+--- a/src/de/snippet.rs
++++ b/src/de/snippet.rs
+@@ -1,18 +1,24 @@
++#[cfg(feature = "snippets")]
+ use std::borrow::Cow;
++#[cfg(feature = "snippets")]
+ use std::fmt;
+ 
++#[cfg(feature = "snippets")]
+ use annotate_snippets::{
+     AnnotationKind, Level, Renderer, Snippet as AnnotateSnippet, renderer::DecorStyle,
+ };
+ 
+ use crate::Location;
++#[cfg(feature = "snippets")]
+ use crate::de_error::{display_location, sanitize_message_text};
++#[cfg(feature = "snippets")]
+ use crate::localizer::Localizer;
+ 
+ /// Borrowed YAML source information used for snippet rendering.
+ ///
+ /// This is intentionally lightweight (borrows `&str`s) so we can format errors without
+ /// storing the whole YAML input inside error values.
++#[cfg(feature = "snippets")]
+ #[derive(Clone, Copy, Debug)]
+ pub(crate) struct SnippetSource<'a> {
+     /// The YAML text to render a snippet from.
+@@ -37,15 +43,20 @@ pub(crate) enum LineMapping {
+ 
+ struct SnippetWindowRows<'a> {
+     relative_row: usize,
++    #[cfg(feature = "snippets")]
+     total_lines: usize,
+     window_start_row: usize,
++    #[cfg(feature = "snippets")]
+     window_end_row: usize,
+     window_start_absolute_row: usize,
++    #[cfg(feature = "snippets")]
+     window_start: usize,
+     window_text: &'a str,
++    #[cfg(feature = "snippets")]
+     line_starts: Vec<usize>,
+ }
+ 
++#[cfg(feature = "snippets")]
+ impl SnippetWindowRows<'_> {
+     fn max_display_row(&self, line_offset: usize) -> usize {
+         self.window_start_absolute_row
+@@ -55,6 +66,7 @@ impl SnippetWindowRows<'_> {
+     }
+ }
+ 
++#[cfg(feature = "snippets")]
+ struct SnippetRenderWindow<'a> {
+     rows: SnippetWindowRows<'a>,
+     error_col: usize,
+@@ -119,16 +131,21 @@ fn resolve_window_rows<'a>(
+ 
+     Ok(SnippetWindowRows {
+         relative_row,
++        #[cfg(feature = "snippets")]
+         total_lines,
+         window_start_row,
++        #[cfg(feature = "snippets")]
+         window_end_row,
+         window_start_absolute_row,
++        #[cfg(feature = "snippets")]
+         window_start,
+         window_text,
++        #[cfg(feature = "snippets")]
+         line_starts,
+     })
+ }
+ 
++#[cfg(feature = "snippets")]
+ fn resolve_render_window<'a>(
+     text: &'a str,
+     location: &Location,
+@@ -257,9 +274,12 @@ pub(crate) fn crop_source_window(
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    #[cfg(feature = "snippets")]
+     use crate::localizer::DefaultEnglishLocalizer;
++    #[cfg(feature = "snippets")]
+     use std::fmt;
+ 
++    #[cfg(feature = "snippets")]
+     struct SecondarySnippet<'a> {
+         text: &'a str,
+         location: Location,
+@@ -267,12 +287,14 @@ mod tests {
+         msg: &'a str,
+     }
+ 
++    #[cfg(feature = "snippets")]
+     struct PrimarySnippet<'a> {
+         text: &'a str,
+         location: Location,
+         msg: &'a str,
+     }
+ 
++    #[cfg(feature = "snippets")]
+     impl fmt::Display for PrimarySnippet<'_> {
+         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+             Snippet::new(self.text, "<test>", 8).fmt_or_fallback(
+@@ -285,6 +307,7 @@ mod tests {
+         }
+     }
+ 
++    #[cfg(feature = "snippets")]
+     impl fmt::Display for SecondarySnippet<'_> {
+         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+             fmt_snippet_window_offset_or_fallback(
+@@ -394,6 +417,7 @@ mod tests {
+         assert!(!cropped.contains('\x07'));
+     }
+ 
++    #[cfg(feature = "snippets")]
+     #[test]
+     fn secondary_snippet_caret_aligns_with_two_digit_line_gutter() {
+         let mut text = String::new();
+@@ -462,14 +486,17 @@ mod tests {
+             .err(),
+             Some(5)
+         );
+-        assert_eq!(
+-            resolve_render_window("line", &Location::new(1, 99), LineMapping::Identity).err(),
+-            Some(1)
+-        );
++        #[cfg(feature = "snippets")]
++        {
++            assert_eq!(
++                resolve_render_window("line", &Location::new(1, 99), LineMapping::Identity).err(),
++                Some(1)
++            );
+ 
+-        let newline =
+-            resolve_render_window("a\n", &Location::new(1, 2), LineMapping::Identity).unwrap();
+-        assert_eq!(newline.local_start, newline.local_end);
++            let newline =
++                resolve_render_window("a\n", &Location::new(1, 2), LineMapping::Identity).unwrap();
++            assert_eq!(newline.local_start, newline.local_end);
++        }
+     }
+ 
+     #[test]
+@@ -492,6 +519,7 @@ mod tests {
+         );
+     }
+ 
++    #[cfg(feature = "snippets")]
+     #[test]
+     fn render_fallbacks_and_secondary_eof_carets_are_stable() {
+         assert_eq!(
+@@ -556,6 +584,7 @@ mod tests {
+         assert!(labeled.contains("^ at eof"));
+     }
+ 
++    #[cfg(feature = "snippets")]
+     #[test]
+     fn display_line_offsets_keep_primary_and_secondary_carets_on_the_original_text() {
+         struct OffsetSnippet {
+@@ -612,10 +641,13 @@ mod tests {
+ 
+     #[test]
+     fn terminal_cleanliness_covers_ascii_and_c1_controls() {
+-        assert!(is_terminal_snippet_clean("clean\n\ttext"));
+-        assert!(!is_terminal_snippet_clean("escape\u{1b}"));
+-        assert!(!is_terminal_snippet_clean("c1\u{0085}"));
+-        assert!(is_terminal_snippet_clean("unicode é"));
++        #[cfg(feature = "snippets")]
++        {
++            assert!(is_terminal_snippet_clean("clean\n\ttext"));
++            assert!(!is_terminal_snippet_clean("escape\u{1b}"));
++            assert!(!is_terminal_snippet_clean("c1\u{0085}"));
++            assert!(is_terminal_snippet_clean("unicode é"));
++        }
+ 
+         let sanitized = sanitize_terminal_snippet_preserve_len("a\u{0085}b".to_owned());
+         assert_eq!(sanitized.len(), "a\u{0085}b".len());
+@@ -624,32 +656,38 @@ mod tests {
+ 
+     #[test]
+     fn crop_and_coordinate_helpers_cover_empty_crlf_and_eof_edges() {
+-        assert_eq!(
+-            crop_window_text("abc", 1, 1, 1, 0, 0, 1),
+-            ("abc".into(), 0, 1)
+-        );
++        #[cfg(feature = "snippets")]
++        {
++            assert_eq!(
++                crop_window_text("abc", 1, 1, 1, 0, 0, 1),
++                ("abc".into(), 0, 1)
++            );
+ 
+-        let (normalized, start, end) = crop_window_text("abc\r\n", 1, 1, 4, 0, 3, 3);
+-        assert_eq!(normalized, "abc\n");
+-        assert_eq!((start, end), (3, 3));
++            let (normalized, start, end) = crop_window_text("abc\r\n", 1, 1, 4, 0, 3, 3);
++            assert_eq!(normalized, "abc\n");
++            assert_eq!((start, end), (3, 3));
+ 
+-        let (trailing, start, end) = crop_window_text("abc\n", 1, 2, 1, 2, 4, 4);
+-        assert_eq!(trailing, "abc\n");
+-        assert_eq!((start, end), (4, 4));
++            let (trailing, start, end) = crop_window_text("abc\n", 1, 2, 1, 2, 4, 4);
++            assert_eq!(trailing, "abc\n");
++            assert_eq!((start, end), (4, 4));
++        }
+ 
+         assert_eq!(crop_line_by_cols("", 2, 3).0, "");
+         assert_eq!(col_to_byte_offset_in_line("abc", 0), None);
+         assert_eq!(col_to_byte_offset_in_line("abc", 9), None);
+         assert!(line_starts("").is_empty());
+-        assert_eq!(line_col_to_byte_offset_with_starts("", &[], 1, 1), None);
+-        assert_eq!(line_col_to_byte_offset_with_starts("a", &[0], 0, 1), None);
+-        assert_eq!(line_col_to_byte_offset_with_starts("a", &[0], 2, 1), None);
+-        assert_eq!(
+-            line_col_to_byte_offset_with_starts("a\r\n", &[0, 3], 1, 2),
+-            Some(1)
+-        );
+-        assert_eq!(next_char_boundary("a", 1), None);
+-        assert_eq!(next_char_boundary("a", 0), Some(1));
++        #[cfg(feature = "snippets")]
++        {
++            assert_eq!(line_col_to_byte_offset_with_starts("", &[], 1, 1), None);
++            assert_eq!(line_col_to_byte_offset_with_starts("a", &[0], 0, 1), None);
++            assert_eq!(line_col_to_byte_offset_with_starts("a", &[0], 2, 1), None);
++            assert_eq!(
++                line_col_to_byte_offset_with_starts("a\r\n", &[0, 3], 1, 2),
++                Some(1)
++            );
++            assert_eq!(next_char_boundary("a", 1), None);
++            assert_eq!(next_char_boundary("a", 0), Some(1));
++        }
+     }
+ }
+ 
+@@ -661,6 +699,7 @@ mod tests {
+ /// - and horizontal cropping policy (`crop_radius`).
+ ///
+ /// This is passed by value (Copy) to keep call sites concise and to avoid long argument lists.
++#[cfg(feature = "snippets")]
+ #[derive(Clone, Copy, Debug)]
+ pub(crate) struct Snippet<'a> {
+     pub(crate) source: SnippetSource<'a>,
+@@ -672,6 +711,7 @@ pub(crate) struct Snippet<'a> {
+     pub(crate) crop_radius: usize,
+ }
+ 
++#[cfg(feature = "snippets")]
+ impl<'a> Snippet<'a> {
+     #[inline]
+     /// Create a snippet renderer configuration for a full-text source (line numbers start at 1).
+@@ -784,6 +824,7 @@ impl<'a> Snippet<'a> {
+ 
+ /// Like [`fmt_snippet_window_or_fallback`], but renders against a text fragment whose line
+ /// numbering may be offset.
++#[cfg(feature = "snippets")]
+ pub(crate) fn fmt_snippet_window_offset_or_fallback(
+     f: &mut fmt::Formatter<'_>,
+     location: &Location,
+@@ -804,6 +845,7 @@ pub(crate) fn fmt_snippet_window_offset_or_fallback(
+     )
+ }
+ 
++#[cfg(feature = "snippets")]
+ pub(crate) fn snippet_window_frame_prefix_offset(
+     text: &str,
+     start_line: usize,
+@@ -821,10 +863,12 @@ pub(crate) fn snippet_window_frame_prefix_offset(
+     ))
+ }
+ 
++#[cfg(feature = "snippets")]
+ fn snippet_window_frame_prefix(gutter_width: usize) -> String {
+     format!("{:>gutter_width$} |", "")
+ }
+ 
++#[cfg(feature = "snippets")]
+ fn fmt_snippet_window_with_mapping_or_fallback(
+     f: &mut fmt::Formatter<'_>,
+     location: &Location,
+@@ -932,6 +976,7 @@ fn fmt_snippet_window_with_mapping_or_fallback(
+ /// Print a message optionally suffixed with a localized location suffix.
+ ///
+ /// Used as a fallback when snippet rendering is not possible.
++#[cfg(feature = "snippets")]
+ fn fmt_with_location(
+     f: &mut fmt::Formatter<'_>,
+     l10n: &dyn Localizer,
+@@ -948,6 +993,7 @@ fn fmt_with_location(
+ /// Treats:
+ /// - ASCII C0 controls (0x00..=0x1F) and DEL (0x7F) as unsafe (except \n/\t)
+ /// - UTF-8 encoded C1 controls U+0080..U+009F (bytes: 0xC2 0x80..=0x9F) as unsafe.
++#[cfg(feature = "snippets")]
+ pub(crate) fn is_terminal_snippet_clean(text: &str) -> bool {
+     let b = text.as_bytes();
+ 
+@@ -1010,6 +1056,7 @@ pub(crate) fn sanitize_terminal_snippet_preserve_len(s: String) -> String {
+ 
+ struct WindowLine<'a> {
+     row: usize,
++    #[cfg(feature = "snippets")]
+     line_start_old: usize,
+     line: &'a str,
+     had_nl: bool,
+@@ -1039,6 +1086,7 @@ fn visit_window_lines(
+ 
+         visit(WindowLine {
+             row,
++            #[cfg(feature = "snippets")]
+             line_start_old: old_pos,
+             line,
+             had_nl,
+@@ -1063,6 +1111,7 @@ fn visit_window_lines(
+ /// - Rebases the primary annotation span (`local_start..local_end`) to the new, cropped text.
+ /// - Strips a trailing `\r` from each line (CRLF normalization) to avoid column skew and
+ ///   terminal rendering issues.
++#[cfg(feature = "snippets")]
+ fn crop_window_text(
+     window_text: &str,
+     window_start_row: usize,
+@@ -1172,7 +1221,9 @@ fn crop_window_text(
+ /// Used to rebase the annotation span after applying horizontal cropping.
+ #[derive(Clone, Copy, Debug)]
+ struct LineCrop {
++    #[cfg(feature = "snippets")]
+     start_byte: usize,
++    #[cfg(feature = "snippets")]
+     prefix_bytes: usize,
+ }
+ 
+@@ -1187,7 +1238,9 @@ fn crop_line_by_cols(line: &str, left_col_1: usize, right_col_1: usize) -> (Stri
+         return (
+             String::new(),
+             LineCrop {
++                #[cfg(feature = "snippets")]
+                 start_byte: 0,
++                #[cfg(feature = "snippets")]
+                 prefix_bytes: 0,
+             },
+         );
+@@ -1197,7 +1250,9 @@ fn crop_line_by_cols(line: &str, left_col_1: usize, right_col_1: usize) -> (Stri
+         return (
+             line.to_owned(),
+             LineCrop {
++                #[cfg(feature = "snippets")]
+                 start_byte: 0,
++                #[cfg(feature = "snippets")]
+                 prefix_bytes: 0,
+             },
+         );
+@@ -1221,11 +1276,14 @@ fn crop_line_by_cols(line: &str, left_col_1: usize, right_col_1: usize) -> (Stri
+         out.push('…');
+     }
+ 
++    #[cfg(feature = "snippets")]
+     let prefix_bytes = if left_clipped { '…'.len_utf8() } else { 0 };
+     (
+         out,
+         LineCrop {
++            #[cfg(feature = "snippets")]
+             start_byte,
++            #[cfg(feature = "snippets")]
+             prefix_bytes,
+         },
+     )
+@@ -1291,6 +1349,7 @@ fn line_starts(source: &str) -> Vec<usize> {
+ /// CRLF handling:
+ /// - If the line ends with `\r\n`, the `\r` is stripped for column computation so that columns
+ ///   match what users typically see (and so that column `len+1` means "EOL before newline").
++#[cfg(feature = "snippets")]
+ fn line_col_to_byte_offset_with_starts(
+     source: &str,
+     starts: &[usize],
+@@ -1328,6 +1387,7 @@ fn line_col_to_byte_offset_with_starts(
+ /// Return the next UTF-8 character boundary after `start`.
+ ///
+ /// Used to create a minimal (single-character) span for the primary annotation.
++#[cfg(feature = "snippets")]
+ fn next_char_boundary(source: &str, start: usize) -> Option<usize> {
+     if start >= source.len() {
+         return None;
+diff --git a/tests/alias_error_issue_199.rs b/tests/alias_error_issue_199.rs
+index e7226c5a7c6c3a853260fdfb854dc2ca8a6ee8a4..0b9ddfbfaee85b9954f67241771e4b8f549dee82 100644
+--- a/tests/alias_error_issue_199.rs
++++ b/tests/alias_error_issue_199.rs
+@@ -409,6 +409,7 @@ fn mapping_alias_respects_location_suppression_throughout_nested_errors() {
+     assert_eq!(error.render_with_formatter(&formatter), "invalid u16");
+ }
+ 
++#[cfg(feature = "snippets")]
+ #[test]
+ fn mapping_alias_snippet_has_no_embedded_plain_text_locations() {
+     let outer = mapping_alias_error();
+@@ -453,20 +454,28 @@ fn mapping_alias_snippet_retains_a_failing_field_far_from_the_anchor() {
+         );
+ 
+         let rendered = error.to_string();
+-        assert!(rendered.contains("port: eighty"), "{rendered}");
+-        assert!(rendered.contains(":32:9"), "{rendered}");
+-        assert!(rendered.contains("the error occurred here"), "{rendered}");
+-        assert!(rendered.contains("the value is used here"), "{rendered}");
+-        assert!(rendered.contains("defined here"), "{rendered}");
+-        let mut lines = rendered.lines();
+-        let value_line = lines
+-            .find(|line| line.contains("port: eighty"))
+-            .expect("the failing value is shown");
+-        let marker_line = lines.next().expect("the failing value has a marker");
++        #[cfg(feature = "snippets")]
++        {
++            assert!(rendered.contains("port: eighty"), "{rendered}");
++            assert!(rendered.contains(":32:9"), "{rendered}");
++            assert!(rendered.contains("the error occurred here"), "{rendered}");
++            assert!(rendered.contains("the value is used here"), "{rendered}");
++            assert!(rendered.contains("defined here"), "{rendered}");
++            let mut lines = rendered.lines();
++            let value_line = lines
++                .find(|line| line.contains("port: eighty"))
++                .expect("the failing value is shown");
++            let marker_line = lines.next().expect("the failing value has a marker");
++            assert_eq!(
++                marker_line.find('^'),
++                value_line.find("eighty"),
++                "the marker must point to the invalid value, not the beginning of the anchor:\n{rendered}"
++            );
++        }
++        #[cfg(not(feature = "snippets"))]
+         assert_eq!(
+-            marker_line.find('^'),
+-            value_line.find("eighty"),
+-            "the marker must point to the invalid value, not the beginning of the anchor:\n{rendered}"
++            rendered,
++            "invalid u16 at line 32, column 9 (defined at line 2, column 3) (used at line 63, column 7)"
+         );
+     }
+ }
+@@ -495,28 +504,32 @@ fn mapping_alias_snippet_retains_a_failing_field_far_along_the_anchor_line() {
+         "alias windows sharing the same source line must exclude the distant failing value"
+     );
+ 
+-    let rendered = error.to_string();
+-    assert!(
+-        rendered.contains(&format!(
+-            "note: line 1 column {failing_column}: the error occurred here"
+-        )),
+-        "{rendered}"
+-    );
+-    assert!(rendered.contains("the error occurred here"), "{rendered}");
+-    let mut lines = rendered.lines();
+-    let value_line = lines
+-        .find(|line| line.contains("port: eighty"))
+-        .expect("the failing value is shown despite horizontal snippet cropping");
+-    let marker_line = lines.next().expect("the failing value has a marker");
+-    assert_eq!(
+-        marker_line.chars().position(|character| character == '^'),
+-        value_line
+-            .find("eighty")
+-            .map(|offset| value_line[..offset].chars().count()),
+-        "the marker must point to the distant invalid value:\n{rendered}"
+-    );
++    #[cfg(feature = "snippets")]
++    {
++        let rendered = error.to_string();
++        assert!(
++            rendered.contains(&format!(
++                "note: line 1 column {failing_column}: the error occurred here"
++            )),
++            "{rendered}"
++        );
++        assert!(rendered.contains("the error occurred here"), "{rendered}");
++        let mut lines = rendered.lines();
++        let value_line = lines
++            .find(|line| line.contains("port: eighty"))
++            .expect("the failing value is shown despite horizontal snippet cropping");
++        let marker_line = lines.next().expect("the failing value has a marker");
++        assert_eq!(
++            marker_line.chars().position(|character| character == '^'),
++            value_line
++                .find("eighty")
++                .map(|offset| value_line[..offset].chars().count()),
++            "the marker must point to the distant invalid value:\n{rendered}"
++        );
++    }
+ }
+ 
++#[cfg(feature = "snippets")]
+ #[test]
+ fn mapping_alias_snippet_localizes_the_failing_value_label() {
+     struct Localized;
+diff --git a/tests/alias_use_location.rs b/tests/alias_use_location.rs
+index eb16d005356c4eb1d55779bfc0e82c61658c381d..30689bd9f868c4453fe6424ca13d44b7d42a6265 100644
+--- a/tests/alias_use_location.rs
++++ b/tests/alias_use_location.rs
+@@ -135,12 +135,20 @@ fn unknown_alias_use_keeps_the_definition_only_fallback() {
+ fn snippet_and_miette_do_not_embed_plain_alias_use_suffixes() {
+     let error = parse(SCALAR, false, true);
+     let formatter = DefaultMessageFormatter.with_localizer(&Labels);
+-    let rendered = error.render_with_formatter(&formatter);
+-    assert!(rendered.contains("the value is used here"), "{rendered}");
+-    assert!(rendered.contains("defined here"), "{rendered}");
+-    assert!(!rendered.contains("[use"), "{rendered}");
+-    assert!(!rendered.contains("[definition"), "{rendered}");
+-    assert!(!rendered.contains("[failure"), "{rendered}");
++    #[cfg(feature = "snippets")]
++    {
++        let rendered = error.render_with_formatter(&formatter);
++        assert!(rendered.contains("the value is used here"), "{rendered}");
++        assert!(rendered.contains("defined here"), "{rendered}");
++        assert!(!rendered.contains("[use"), "{rendered}");
++        assert!(!rendered.contains("[definition"), "{rendered}");
++        assert!(!rendered.contains("[failure"), "{rendered}");
++    }
++    #[cfg(not(feature = "snippets"))]
++    {
++        let rendered = error.render_with_formatter(&formatter);
++        assert_eq!(rendered, r"invalid u16 [definition 1:10] [use 2:7]\n\u{1b}");
++    }
+ 
+     #[cfg(feature = "miette")]
+     {
+diff --git a/tests/basic_tests.rs b/tests/basic_tests.rs
+index c7304901aecd2000afd8ab05859c8e4078d96d88..cf47ac8e77a5638a07dcd12df02727b0e65d77ca 100644
+--- a/tests/basic_tests.rs
++++ b/tests/basic_tests.rs
+@@ -207,13 +207,21 @@ plain
+         ));
+ 
+         let rendered = err.to_string();
++        #[cfg(feature = "snippets")]
++        {
++            assert!(
++                rendered.contains("--> <input>:1:1"),
++                "expected snippet location, got: {rendered}"
++            );
++            assert!(
++                rendered.contains('@'),
++                "expected offending input in snippet, got: {rendered}"
++            );
++        }
++        #[cfg(not(feature = "snippets"))]
+         assert!(
+-            rendered.contains("--> <input>:1:1"),
+-            "expected snippet location, got: {rendered}"
+-        );
+-        assert!(
+-            rendered.contains('@'),
+-            "expected offending input in snippet, got: {rendered}"
++            rendered.contains("line 1, column 1"),
++            "expected plain location fallback, got: {rendered}"
+         );
+     }
+ 
+diff --git a/tests/deserialize_with.rs b/tests/deserialize_with.rs
+index 1a041e32b3316b09433f551558255fb90e22835e..5fda7d6072167d18c864427d61cdab6d6308b92c 100644
+--- a/tests/deserialize_with.rs
++++ b/tests/deserialize_with.rs
+@@ -61,13 +61,21 @@ hash_map:
+     let err = serde_saphyr::from_str::<Cfg>(yaml).expect_err("must fail");
+     let rendered = err.to_string();
+ 
+-    // We should render a rustc-like snippet block.
+-    assert!(
+-        rendered.contains(" -->"),
+-        "expected snippet header, got: {rendered}"
+-    );
++    // We should render a rustc-like snippet block when snippets are enabled.
++    #[cfg(feature = "snippets")]
++    {
++        assert!(
++            rendered.contains(" -->"),
++            "expected snippet header, got: {rendered}"
++        );
++        assert!(
++            rendered.contains('^'),
++            "expected span marker in snippet, got: {rendered}"
++        );
++    }
++    #[cfg(not(feature = "snippets"))]
+     assert!(
+-        rendered.contains('^'),
+-        "expected span marker in snippet, got: {rendered}"
++        rendered.contains("invalid u64") && rendered.contains("line 5, column 16"),
++        "expected plain error fallback, got: {rendered}"
+     );
+ }
+diff --git a/tests/invalid_length.rs b/tests/invalid_length.rs
+index ea63d45431132f3b4adec85457b74a6601326184..4c8e1253f2a8b4e474ed509cdfa2bd435dcca843 100644
+--- a/tests/invalid_length.rs
++++ b/tests/invalid_length.rs
+@@ -104,6 +104,7 @@ fn alias_errors_expose_the_structured_cause_to_callers_and_formatters() {
+         let message = "length 3; expected a tuple of size 2";
+         let snippet = error.render_with_formatter(&LengthFormatter);
+         assert!(snippet.contains(message), "{snippet}");
++        #[cfg(feature = "snippets")]
+         assert!(snippet.contains(" --> "), "{snippet}");
+         let plain = error.render_with_options(serde_saphyr::render_options! {
+             formatter: &LengthFormatter,
+diff --git a/tests/location.rs b/tests/location.rs
+index ffeb2fc6bb1f19cd71e182e63189b0d2ffb599ab..ff1d64f470a2858bec20f4e980a4d2f77bfac209 100644
+--- a/tests/location.rs
++++ b/tests/location.rs
+@@ -226,12 +226,16 @@ fn error_with_snippet_renders_diagnostic_and_preserves_message() {
+         rendered.contains("alias references unknown anchor"),
+         "rendered output must include the original message.\nrendered: {rendered}"
+     );
++    #[cfg(feature = "snippets")]
+     assert!(
+         rendered.contains("<input>:1:1"),
+         "rendered output should include origin and coordinates.\nrendered: {rendered}"
+     );
++    #[cfg(not(feature = "snippets"))]
++    assert_eq!(rendered, plain);
+ }
+ 
++#[cfg(feature = "snippets")]
+ #[test]
+ fn with_snippet_enabled_by_default_in_from_str() {
+     let yaml = "*missing";
+@@ -312,10 +316,16 @@ fn with_snippet_only_contains_lines_near_error() {
+         Error::WithSnippet { regions, .. } => {
+             // The error stores only a cropped source window; snippet formatting is deferred.
+             let rendered = err.to_string();
++            #[cfg(feature = "snippets")]
+             assert!(
+                 rendered.contains("<input>"),
+                 "expected snippet output header, got: {rendered}"
+             );
++            #[cfg(not(feature = "snippets"))]
++            assert!(
++                rendered.contains("unknown anchor"),
++                "expected plain message fallback, got: {rendered}"
++            );
+ 
+             // Core requirement: snippet should NOT include content far away from the error.
+             assert!(
+@@ -336,6 +346,7 @@ fn with_snippet_only_contains_lines_near_error() {
+     }
+ }
+ 
++#[cfg(feature = "snippets")]
+ #[test]
+ fn with_snippet_enabled_for_from_slice_with_options() {
+     let yaml = "*missing";
+@@ -371,6 +382,7 @@ fn render_with_custom_message_formatter_affects_output() {
+         custom.contains("CUSTOM_MESSAGE"),
+         "expected custom message in rendered output.\nrendered: {custom}"
+     );
++    #[cfg(feature = "snippets")]
+     assert!(
+         custom.contains("<input>"),
+         "expected snippet output to still be present.\nrendered: {custom}"
+diff --git a/tests/missing_fields.rs b/tests/missing_fields.rs
+index 1994416078d1c61ac2bf47360c21542e376f3896..1b3e2c10a2798e613ddd554651a5c5496f3156d8 100644
+--- a/tests/missing_fields.rs
++++ b/tests/missing_fields.rs
+@@ -16,13 +16,21 @@ struct Root {
+ 
+ #[track_caller]
+ fn assert_has_snippet(rendered: &str) {
++    #[cfg(feature = "snippets")]
++    {
++        assert!(
++            rendered.contains(" -->"),
++            "expected snippet header, got: {rendered}"
++        );
++        assert!(
++            rendered.contains('^'),
++            "expected span marker in snippet, got: {rendered}"
++        );
++    }
++    #[cfg(not(feature = "snippets"))]
+     assert!(
+-        rendered.contains(" -->"),
+-        "expected snippet header, got: {rendered}"
+-    );
+-    assert!(
+-        rendered.contains('^'),
+-        "expected span marker in snippet, got: {rendered}"
++        rendered.contains("at line "),
++        "expected plain location fallback, got: {rendered}"
+     );
+ }
+ 
+diff --git a/tests/optional_snippets.rs b/tests/optional_snippets.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0137fd0335500c6d51baca5a266f65ddf8a0d127
+--- /dev/null
++++ b/tests/optional_snippets.rs
+@@ -0,0 +1,31 @@
++#![cfg(feature = "deserialize")]
++
++//! Verify error formatting and rendering when the `snippets` feature is enabled or disabled.
++
++use serde_saphyr::{Error, SnippetMode};
++
++#[test]
++fn display_and_render_work_with_or_without_snippets_feature() {
++    let err = serde_saphyr::from_str::<u16>("eighty\n").unwrap_err();
++    assert!(matches!(err, Error::WithSnippet { .. }));
++    assert_eq!(err.location().map(|l| (l.line(), l.column())), Some((1, 1)));
++
++    let plain = err.render_with_options(serde_saphyr::render_options! {
++        snippets: SnippetMode::Off,
++    });
++    assert_eq!(plain, "invalid u16 at line 1, column 1");
++    assert_eq!(err.without_snippet().to_string(), plain);
++
++    let rendered = err.to_string();
++    #[cfg(feature = "snippets")]
++    {
++        assert!(rendered.contains("--> <input>:1:1"), "{rendered}");
++        assert!(rendered.contains("1 | eighty"), "{rendered}");
++    }
++    #[cfg(not(feature = "snippets"))]
++    {
++        assert_eq!(rendered, plain);
++        assert_eq!(err.render(), plain);
++        assert!(!rendered.contains("--> "), "{rendered}");
++    }
++}
+diff --git a/tests/render_line_offset.rs b/tests/render_line_offset.rs
+index d4eb09947f54e66c5834fa6adfe78db2e01f2155..50ad488a043eceee8c960ee55b01e4f642684498 100644
+--- a/tests/render_line_offset.rs
++++ b/tests/render_line_offset.rs
+@@ -16,6 +16,7 @@ fn render(error: &Error, snippets: SnippetMode) -> String {
+     })
+ }
+ 
++#[cfg(feature = "snippets")]
+ #[track_caller]
+ fn assert_marker_points_to(rendered: &str, source: &str, value: &str) {
+     let mut lines = rendered.lines();
+@@ -42,17 +43,24 @@ fn string_and_reader_render_first_line_as_10000_without_changing_stored_location
+         );
+ 
+         let rendered = render(&error, SnippetMode::Auto);
+-        assert!(rendered.contains(":10000:1"), "{rendered}");
+-        assert!(rendered.contains("10000 | eighty"), "{rendered}");
+-        assert_marker_points_to(&rendered, "eighty", "eighty");
++        #[cfg(feature = "snippets")]
++        {
++            assert!(rendered.contains(":10000:1"), "{rendered}");
++            assert!(rendered.contains("10000 | eighty"), "{rendered}");
++            assert_marker_points_to(&rendered, "eighty", "eighty");
++        }
++        #[cfg(not(feature = "snippets"))]
++        assert_eq!(rendered, "invalid u8 at line 10000, column 1");
+         assert_eq!(render(&error, SnippetMode::Auto), rendered);
+         assert_eq!(error.location(), Some(original_location));
+         assert_eq!(error.location().unwrap().span(), original_span);
+         assert_eq!(error.to_string(), original_render);
++        #[cfg(feature = "snippets")]
+         assert!(original_render.contains(":1:1"), "{original_render}");
+     }
+ }
+ 
++#[cfg(feature = "snippets")]
+ #[test]
+ fn reader_snapshot_keeps_the_correct_lines_when_its_window_starts_late() {
+     let mut yaml = String::new();
+@@ -93,14 +101,22 @@ fn alias_use_definition_and_failing_value_all_receive_the_offset() {
+             "invalid u16 at line 10001, column 9 (defined at line 10001, column 3) (used at line 10002, column 7)"
+         );
+         let rendered = render(&error, SnippetMode::Auto);
+-        for location in [":10001:9", "anchor at line 10001 column 3", ":10002:7"] {
+-            assert!(
+-                rendered.contains(location),
+-                "missing {location}: {rendered}"
+-            );
++        #[cfg(feature = "snippets")]
++        {
++            for location in [":10001:9", "anchor at line 10001 column 3", ":10002:7"] {
++                assert!(
++                    rendered.contains(location),
++                    "missing {location}: {rendered}"
++                );
++            }
++            assert!(rendered.contains("10000 | base: &b"), "{rendered}");
++            assert!(rendered.contains("10001 |   port: eighty"), "{rendered}");
+         }
+-        assert!(rendered.contains("10000 | base: &b"), "{rendered}");
+-        assert!(rendered.contains("10001 |   port: eighty"), "{rendered}");
++        #[cfg(not(feature = "snippets"))]
++        assert_eq!(
++            rendered,
++            "invalid u16 at line 10001, column 9 (defined at line 10001, column 3) (used at line 10002, column 7)"
++        );
+     }
+ }
+ 
+@@ -196,13 +212,18 @@ fn only_root_source_locations_and_include_sites_are_shifted() {
+             "invalid u16 at line 1, column 1"
+         );
+         let rendered = render(&error, SnippetMode::Auto);
+-        assert!(rendered.contains("port.yaml:1:1"), "{rendered}");
+-        assert!(rendered.contains("1 | eighty"), "{rendered}");
+-        assert!(
+-            rendered.contains("10000 | port: !include port.yaml"),
+-            "{rendered}"
+-        );
+-        assert!(!rendered.contains("port.yaml:10000:"), "{rendered}");
++        #[cfg(feature = "snippets")]
++        {
++            assert!(rendered.contains("port.yaml:1:1"), "{rendered}");
++            assert!(rendered.contains("1 | eighty"), "{rendered}");
++            assert!(
++                rendered.contains("10000 | port: !include port.yaml"),
++                "{rendered}"
++            );
++            assert!(!rendered.contains("port.yaml:10000:"), "{rendered}");
++        }
++        #[cfg(not(feature = "snippets"))]
++        assert_eq!(rendered, "invalid u16 at line 1, column 1");
+     }
+ 
+     // Enabling includes also assigns a source id to the root document.
+@@ -236,12 +257,15 @@ mod validation {
+             );
+         }
+ 
+-        let snippet = render(error, SnippetMode::Auto);
+-        for location in [":10000:4", ":10001:4"] {
+-            assert!(snippet.contains(location), "{snippet}");
++        #[cfg(feature = "snippets")]
++        {
++            let snippet = render(error, SnippetMode::Auto);
++            for location in [":10000:4", ":10001:4"] {
++                assert!(snippet.contains(location), "{snippet}");
++            }
++            assert!(snippet.contains("10000 | a: \"\""), "{snippet}");
++            assert!(snippet.contains("10001 | b: \"\""), "{snippet}");
+         }
+-        assert!(snippet.contains("10000 | a: \"\""), "{snippet}");
+-        assert!(snippet.contains("10001 | b: \"\""), "{snippet}");
+ 
+         let formatter = DefaultMessageFormatter.with_localizer(&Bracketed);
+         let localized = error.render_with_options(serde_saphyr::render_options! {
+@@ -271,9 +295,12 @@ mod validation {
+                 "{rendered}"
+             );
+         }
+-        let rendered = render(error, SnippetMode::Auto);
+-        for line in [10001, 10002, 10004, 10005] {
+-            assert!(rendered.contains(&format!(":{line}:4")), "{rendered}");
++        #[cfg(feature = "snippets")]
++        {
++            let rendered = render(error, SnippetMode::Auto);
++            for line in [10001, 10002, 10004, 10005] {
++                assert!(rendered.contains(&format!(":{line}:4")), "{rendered}");
++            }
+         }
+     }
+ 
+diff --git a/tests/render_source_name.rs b/tests/render_source_name.rs
+index 052c56b3b278a099b632efcdf749040561432505..b07556ad7ca40b08eff26b69bc51e85187ddac33 100644
+--- a/tests/render_source_name.rs
++++ b/tests/render_source_name.rs
+@@ -1,5 +1,6 @@
+ #![cfg(feature = "deserialize")]
+ 
++#[cfg(feature = "snippets")]
+ use serde::Deserialize;
+ use serde_saphyr::{Error, SnippetMode};
+ 
+@@ -9,6 +10,7 @@ fn render(error: &Error, source_name: Option<&str>) -> String {
+     })
+ }
+ 
++#[cfg(feature = "snippets")]
+ #[test]
+ fn string_and_reader_source_names_are_deferred_and_combine_with_line_offsets() {
+     for error in [
+@@ -65,6 +67,7 @@ fn source_name_does_not_change_plain_rendering() {
+     );
+ }
+ 
++#[cfg(feature = "snippets")]
+ #[test]
+ fn names_escape_control_characters_and_an_empty_name_is_an_explicit_override() {
+     let error = serde_saphyr::from_str::<u8>("eighty").unwrap_err();
+@@ -80,12 +83,14 @@ fn names_escape_control_characters_and_an_empty_name_is_an_explicit_override() {
+     assert!(!rendered.contains("input"), "{rendered}");
+ }
+ 
++#[cfg(feature = "snippets")]
+ #[derive(Debug, Deserialize)]
+ struct Port {
+     #[serde(rename = "port")]
+     _port: u16,
+ }
+ 
++#[cfg(feature = "snippets")]
+ #[test]
+ fn alias_use_and_distinct_failing_value_headers_use_the_override() {
+     #[derive(Debug, Deserialize)]
+@@ -108,7 +113,7 @@ fn alias_use_and_distinct_failing_value_headers_use_the_override() {
+     }
+ }
+ 
+-#[cfg(feature = "include")]
++#[cfg(all(feature = "include", feature = "snippets"))]
+ #[test]
+ fn included_sources_keep_their_names_while_root_and_include_site_use_the_override() {
+     use serde_saphyr::{IncludeRequest, IncludeResolveError, InputSource, ResolvedInclude};
+@@ -139,7 +144,7 @@ fn included_sources_keep_their_names_while_root_and_include_site_use_the_overrid
+     assert!(rendered.contains("article.md:1:7"), "{rendered}");
+ }
+ 
+-#[cfg(any(feature = "garde", feature = "validator"))]
++#[cfg(all(feature = "snippets", any(feature = "garde", feature = "validator")))]
+ mod validation {
+     use super::*;
+ 
+diff --git a/tests/render_to_writer.rs b/tests/render_to_writer.rs
+index 4028b646121ff2ae98cb9fbbfeeb41d8d9ea5bb8..c3ead5595afb3ac4dbcc373a042d76cf7f43402c 100644
+--- a/tests/render_to_writer.rs
++++ b/tests/render_to_writer.rs
+@@ -33,7 +33,7 @@ fn render_to_appends_with_options(#[case] snippets: SnippetMode) {
+         output,
+         format!("prefix: {}", error.render_with_options(options))
+     );
+-    if snippets == SnippetMode::Off {
++    if snippets == SnippetMode::Off || !cfg!(feature = "snippets") {
+         assert_eq!(output, "prefix: custom error at line 10, column 1");
+     } else {
+         assert!(output.contains("custom error"), "{output}");
+diff --git a/tests/serde_type_errors.rs b/tests/serde_type_errors.rs
+index 4f38adee8476a75df4bb8a19c9bad8f4729cedc5..9d544b4550dca74bf6a66257aee95e061a06fd7c 100644
+--- a/tests/serde_type_errors.rs
++++ b/tests/serde_type_errors.rs
+@@ -19,14 +19,17 @@ fn unknown_field_error_has_location_and_renders_snippet() {
+         rendered.contains("unknown field"),
+         "expected unknown-field error, got: {rendered}"
+     );
+-    assert!(
+-        rendered.contains(" -->"),
+-        "expected snippet header, got: {rendered}"
+-    );
+-    assert!(
+-        rendered.contains('^'),
+-        "expected span marker in snippet, got: {rendered}"
+-    );
++    #[cfg(feature = "snippets")]
++    {
++        assert!(
++            rendered.contains(" -->"),
++            "expected snippet header, got: {rendered}"
++        );
++        assert!(
++            rendered.contains('^'),
++            "expected span marker in snippet, got: {rendered}"
++        );
++    }
+ }
+ 
+ #[test]
+@@ -47,14 +50,17 @@ fn plain_string_into_int_error_has_location_and_renders_snippet() {
+         rendered.contains("i32") || rendered.contains("integer") || rendered.contains("invalid"),
+         "expected integer parse/type error, got: {rendered}"
+     );
+-    assert!(
+-        rendered.contains(" -->"),
+-        "expected snippet header, got: {rendered}"
+-    );
+-    assert!(
+-        rendered.contains('^'),
+-        "expected span marker in snippet, got: {rendered}"
+-    );
++    #[cfg(feature = "snippets")]
++    {
++        assert!(
++            rendered.contains(" -->"),
++            "expected snippet header, got: {rendered}"
++        );
++        assert!(
++            rendered.contains('^'),
++            "expected span marker in snippet, got: {rendered}"
++        );
++    }
+ }
+ 
+ /// A collection where a borrowed `&str` is expected (a value, or a complex mapping key read into
+diff --git a/tests/snippet_rendering.rs b/tests/snippet_rendering.rs
+index 1c4f284cf7f005c0f2a9867a8b9b72debdca2401..6fda49d9a2f59351327595f3f74b6bd5c81bb0d1 100644
+--- a/tests/snippet_rendering.rs
++++ b/tests/snippet_rendering.rs
+@@ -1,4 +1,4 @@
+-#![cfg(all(feature = "serialize", feature = "deserialize"))]
++#![cfg(all(feature = "serialize", feature = "deserialize", feature = "snippets"))]
+ use serde::Deserialize;
+ use serde_saphyr::{from_str, from_str_with_options};
+ 
+diff --git a/tests/terminal_escape_seq_filtering.rs b/tests/terminal_escape_seq_filtering.rs
+index 79f6cb34741de8a8020813ba2d746021b6d9768e..571193eb644b7cbf24727a60294ef3b9c31d1df4 100644
+--- a/tests/terminal_escape_seq_filtering.rs
++++ b/tests/terminal_escape_seq_filtering.rs
+@@ -8,9 +8,10 @@ use std::borrow::Cow;
+ use std::collections::BTreeMap;
+ 
+ use serde::Deserialize;
++#[cfg(feature = "snippets")]
++use serde_saphyr::CroppedRegion;
+ use serde_saphyr::{
+-    CroppedRegion, Error, Localizer, Location, MessageFormatter, SnippetMode, UserMessageFormatter,
+-    from_str,
++    Error, Localizer, Location, MessageFormatter, SnippetMode, UserMessageFormatter, from_str,
+ };
+ 
+ #[derive(Debug, Deserialize)]
+@@ -125,10 +126,13 @@ fn alias_messages_are_sanitized_after_unwrapping_the_original_error() {
+     assert!(!plain.contains('\u{7}'), "{plain:?}");
+ 
+     let snippet = error.render_with_formatter(&InjectingFormatter);
++    #[cfg(feature = "snippets")]
+     assert!(
+         snippet.contains(r"prefix\n\u{1b}[31m: custom\nmessage\u{1b}[31m"),
+         "{snippet:?}"
+     );
++    #[cfg(not(feature = "snippets"))]
++    assert_eq!(snippet, plain);
+     assert!(!snippet.contains('\u{1b}'), "{snippet:?}");
+     assert!(!snippet.contains('\u{7}'), "{snippet:?}");
+ 
+@@ -202,17 +206,23 @@ fn custom_formatter_and_localizer_text_is_sanitized_before_layout() {
+     );
+ 
+     let snippet = error.render_with_formatter(&InjectingFormatter);
+-    assert!(
+-        snippet.contains(r"prefix\n\u{1b}[31m: custom\nmessage\u{1b}[31m"),
+-        "{snippet:?}"
+-    );
+-    assert!(
+-        snippet.contains('\n'),
+-        "renderer-owned snippet layout should retain real newlines: {snippet:?}"
+-    );
++    #[cfg(feature = "snippets")]
++    {
++        assert!(
++            snippet.contains(r"prefix\n\u{1b}[31m: custom\nmessage\u{1b}[31m"),
++            "{snippet:?}"
++        );
++        assert!(
++            snippet.contains('\n'),
++            "renderer-owned snippet layout should retain real newlines: {snippet:?}"
++        );
++    }
++    #[cfg(not(feature = "snippets"))]
++    assert_eq!(snippet, plain);
+     assert!(!snippet.contains("custom\nmessage\u{1b}"), "{snippet:?}");
+ }
+ 
++#[cfg(feature = "snippets")]
+ #[test]
+ fn public_snippet_source_names_are_sanitized_at_render_time() {
+     let source = "field: bad\n";
+@@ -331,6 +341,7 @@ fn test_multiple_control_chars_filtered() {
+     assert!(!error_output.contains('\x7F'), "DEL should be filtered");
+ }
+ 
++#[cfg(feature = "snippets")]
+ #[test]
+ fn test_newline_and_tab_preserved() {
+     // \n and \t should be preserved as they're needed for snippet formatting
+@@ -345,6 +356,7 @@ fn test_newline_and_tab_preserved() {
+     // Tab might or might not appear depending on the error location
+ }
+ 
++#[cfg(feature = "snippets")]
+ #[test]
+ fn test_valid_utf8_preserved() {
+     // Normal UTF-8 characters should pass through unchanged
+diff --git a/tests/test_enum_error.rs b/tests/test_enum_error.rs
+index a1830ce2ac1faa173f0adc9205ca817b7e07fb48..64dd1206e0f2503d6b457b87039eb174a00d4496 100644
+--- a/tests/test_enum_error.rs
++++ b/tests/test_enum_error.rs
+@@ -30,8 +30,14 @@ level: warnn
+     let validation_result = serde_saphyr::from_str::<Cfg>(yaml);
+     let error = validation_result.expect_err("expected enum error");
+     let error_text = error.to_string();
++    #[cfg(feature = "snippets")]
+     assert!(
+         error_text.contains("^ unknown variant `warnn`"),
+         "expected error snippet to include invalid value: {error_text}"
+     );
++    #[cfg(not(feature = "snippets"))]
++    assert!(
++        error_text.contains("unknown variant `warnn`") && error_text.contains("line 2, column 8"),
++        "expected plain error fallback: {error_text}"
++    );
+ }
+diff --git a/tests/test_error_chain.rs b/tests/test_error_chain.rs
+index 782bdb903c4d5e0e30a5be145e940554e387afa8..a3c437d7c5d6e4a0e66c4f63cae067bca22c55cc 100644
+--- a/tests/test_error_chain.rs
++++ b/tests/test_error_chain.rs
+@@ -108,7 +108,7 @@ struct Config {
+     foo: Foo,
+ }
+ 
+-#[cfg(feature = "include")]
++#[cfg(all(feature = "include", feature = "snippets"))]
+ fn nested_include_options(bar_source: &'static str) -> Options {
+     serde_saphyr::options! {}.with_include_resolver(
+         move |req: serde_saphyr::IncludeRequest| -> Result<ResolvedInclude, IncludeResolveError> {
+@@ -132,7 +132,7 @@ fn nested_include_options(bar_source: &'static str) -> Options {
+     )
+ }
+ 
+-#[cfg(feature = "include")]
++#[cfg(all(feature = "include", any(feature = "snippets", feature = "miette")))]
+ fn nested_scalar_include_options(bar_source: &'static str) -> Options {
+     serde_saphyr::options! {}.with_include_resolver(
+         move |req: serde_saphyr::IncludeRequest| -> Result<ResolvedInclude, IncludeResolveError> {
+@@ -156,7 +156,7 @@ fn nested_scalar_include_options(bar_source: &'static str) -> Options {
+     )
+ }
+ 
+-#[cfg(feature = "include")]
++#[cfg(all(feature = "include", feature = "snippets"))]
+ #[test]
+ fn test_error_chain() {
+     let yaml = "foo: !include foo.yaml\n";
+@@ -171,7 +171,7 @@ fn test_error_chain() {
+     assert!(err_msg.contains("foo.yaml"));
+ }
+ 
+-#[cfg(feature = "include")]
++#[cfg(all(feature = "include", feature = "snippets"))]
+ #[test]
+ fn test_included_yaml_syntax_error_renders_included_snippet() {
+     let yaml = "foo: !include foo.yaml\n";
+@@ -194,7 +194,7 @@ fn test_included_yaml_syntax_error_renders_included_snippet() {
+     );
+ }
+ 
+-#[cfg(feature = "include")]
++#[cfg(all(feature = "include", feature = "snippets"))]
+ #[test]
+ fn test_included_validation_error_renders_included_snippet() {
+     let yaml = "foo: !include foo.yaml\n";
+diff --git a/tests/test_include_error_snippet.rs b/tests/test_include_error_snippet.rs
+index ec0ee6d530a865d9d08da1e2711a394c8f9a3d76..81cf3709d662546915cc2da976c09ca9f37bd070 100644
+--- a/tests/test_include_error_snippet.rs
++++ b/tests/test_include_error_snippet.rs
+@@ -1,5 +1,9 @@
+-#![cfg(all(feature = "serialize", feature = "deserialize"))]
+-#![cfg(feature = "include")]
++#![cfg(all(
++    feature = "serialize",
++    feature = "deserialize",
++    feature = "include",
++    feature = "snippets"
++))]
+ 
+ use serde::Deserialize;
+ use serde_saphyr::{
+diff --git a/tests/test_missing_field_reporting.rs b/tests/test_missing_field_reporting.rs
+index c5e7ff0b1b681f7c73865771dc3fccd36f5abd6e..6af3b9ddaa4dad890faf55c791e9b5049986d3b4 100644
+--- a/tests/test_missing_field_reporting.rs
++++ b/tests/test_missing_field_reporting.rs
+@@ -24,5 +24,8 @@ fn test_serde_fail() {
+ 
+     // The snippet should point at the unknown key `x`, not the container start.
+     assert!(rendered.contains("unknown field `x`"), "{rendered}");
++    #[cfg(feature = "snippets")]
+     assert!(rendered.contains("--> <input>:5:9"), "{rendered}");
++    #[cfg(not(feature = "snippets"))]
++    assert!(rendered.contains("line 5, column 9"), "{rendered}");
+ }
+diff --git a/tests/test_reader_snippets.rs b/tests/test_reader_snippets.rs
+index a2e8e212820c3b4adab995e8c3a4872c3cffda45..246e5b9238b15b1fb214622b0a27e0b744f1eea8 100644
+--- a/tests/test_reader_snippets.rs
++++ b/tests/test_reader_snippets.rs
+@@ -1,4 +1,4 @@
+-#![cfg(all(feature = "serialize", feature = "deserialize"))]
++#![cfg(all(feature = "serialize", feature = "deserialize", feature = "snippets"))]
+ //! Integration tests for snippet rendering with reader-based parsing.
+ //!
+ //! These tests verify that when parsing YAML from a `std::io::Read` source,
+diff --git a/tests/tuple_excess.rs b/tests/tuple_excess.rs
+index 9cb9c86e7685cf79932cd757939a83b49fbd87a5..a3fa1fce96e77e543e4a26db2a9f8202bedee27d 100644
+--- a/tests/tuple_excess.rs
++++ b/tests/tuple_excess.rs
+@@ -49,7 +49,13 @@ fn nested_tuple_excess_reports_invalid_length() {
+             err.without_snippet().to_string(),
+             "invalid length 3, expected a tuple of size 2 at line 1, column 1"
+         );
++        #[cfg(feature = "snippets")]
+         assert!(err.to_string().contains(" --> "), "{err}");
++        #[cfg(not(feature = "snippets"))]
++        assert_eq!(
++            err.to_string(),
++            "invalid length 3, expected a tuple of size 2 at line 1, column 1"
++        );
+     }
+ }
+ 
+diff --git a/tests/typos.rs b/tests/typos.rs
+index 1731e9aa779e9ab95157149fd6cfc7fd8465ce71..19b0e437f987931eb2a2ca3a72200b23c9e4b332 100644
+--- a/tests/typos.rs
++++ b/tests/typos.rs
+@@ -36,8 +36,14 @@ packages:
+         rendered.contains("unknown field `alia`"),
+         "unexpected error output:\n{rendered}"
+     );
++    #[cfg(feature = "snippets")]
+     assert!(
+         rendered.contains("--> <input>:8:4"),
+         "unexpected error output:\n{rendered}"
+     );
++    #[cfg(not(feature = "snippets"))]
++    assert!(
++        rendered.contains("line 8, column 4"),
++        "unexpected error output:\n{rendered}"
++    );
+ }
+diff --git a/tests/validation_root_label.rs b/tests/validation_root_label.rs
+index 0a3db6d70cafaf5d05ccf68119f78ed78367bd83..6cfc55a47b8626b36751bfb55ba1e3a1a95121f2 100644
+--- a/tests/validation_root_label.rs
++++ b/tests/validation_root_label.rs
+@@ -77,6 +77,7 @@ fn miette_root_validation_uses_the_localized_label() {
+     }
+ }
+ 
++#[cfg(feature = "snippets")]
+ #[test]
+ fn validation_snippets_use_the_localized_root_label() {
+     #[derive(Debug, Deserialize, garde::Validate)]
