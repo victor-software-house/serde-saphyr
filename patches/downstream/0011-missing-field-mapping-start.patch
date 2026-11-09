@@ -1,0 +1,412 @@
+missing-field-mapping-start
+
+From: Victor Araújo <victor@victor-software-house.com>
+
+Downstream-Reason: Backport upstream #296 and #299 (commits 331974b and 9e2a54f): report missing struct fields at the start of their mapping and scope Serde error locations to the YAML document.
+Upstream-Status: accepted
+Drop-When: Rebase onto upstream serde-saphyr 3.0.0.
+---
+ src/de/deserializer.rs                    |   17 ++
+ src/de/error.rs                           |   80 +++++++++++
+ src/de/with_deserializer.rs               |    1 
+ tests/issue_292_missing_field_location.rs |  214 +++++++++++++++++++++++++++++
+ 4 files changed, 307 insertions(+), 5 deletions(-)
+ create mode 100644 tests/issue_292_missing_field_location.rs
+
+diff --git a/src/de/deserializer.rs b/src/de/deserializer.rs
+index 2be9db3b2ffb8d65ea13a08df8224af7ed4bb59c..834075a3f462c33343f334c554bf4e3de29e64d4 100644
+--- a/src/de/deserializer.rs
++++ b/src/de/deserializer.rs
+@@ -8,7 +8,9 @@ use super::base64::decode_base64_yaml;
+ use super::cfg::Cfg;
+ #[cfg(feature = "comments")]
+ use super::commented_deser;
+-use super::error::{Error, MissingFieldLocationGuard, TransformReason};
++use super::error::{
++    Error, MappingStartGuard, MissingFieldLocationGuard, TransformReason, clear_ended_mapping_start,
++};
+ use super::events::{
+     Ev, Events, RecordedEvents, ReplayEvents, attach_alias_locations_if_missing, eof_with_loc,
+     with_deferred_recursive_aliases,
+@@ -1544,6 +1546,7 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
+             where
+                 T: de::DeserializeSeed<'de>,
+             {
++                clear_ended_mapping_start();
+                 let (is_end, defined_location) = {
+                     let peeked = self.ev.peek()?;
+                     match peeked {
+@@ -1632,7 +1635,11 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
+             garde,
+             #[cfg(any(feature = "garde", feature = "validator"))]
+             idx: 0,
+-        })?;
++        });
++        // A visitor may stop before it reads the end, so the last element's ended mapping
++        // must not outlive the sequence.
++        clear_ended_mapping_start();
++        let result = result?;
+         drain_remaining_sequence(self.ev)?;
+         Ok(result)
+     }
+@@ -1683,6 +1690,7 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
+                 where
+                     K: de::DeserializeSeed<'de>,
+                 {
++                    clear_ended_mapping_start();
+                     Ok(None)
+                 }
+ 
+@@ -1717,9 +1725,11 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
+         let child_cfg = self.cfg.enter_container(map_location)?;
+         self.expect_map_start()?;
+ 
+-        // Ensure "missing field" errors (which have no natural span) get attributed to the
++        // Ensure Serde's structural errors (which have no natural span) get attributed to the
+         // current container.
+         let _missing_field_guard = MissingFieldLocationGuard::new(map_reference_location);
++        // A missing field itself is reported at this mapping's start, as serde_yaml does.
++        let _mapping_start_guard = MappingStartGuard::new(map_location);
+ 
+         #[cfg(any(feature = "garde", feature = "validator"))]
+         if let Some(recorder) = self.garde.as_mut() {
+@@ -2011,6 +2021,7 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
+             where
+                 K: de::DeserializeSeed<'de>,
+             {
++                clear_ended_mapping_start();
+                 let mut seed = Some(seed);
+ 
+                 loop {
+diff --git a/src/de/error.rs b/src/de/error.rs
+index 4c9eaece648a1fc81fd5365acccb170f726e3913..381e259a640c730542ca67bdbbc3a681faedc42a 100644
+--- a/src/de/error.rs
++++ b/src/de/error.rs
+@@ -804,6 +804,77 @@ thread_local! {
+     static MISSING_FIELD_FALLBACK: Cell<Option<Location>> = const { Cell::new(None) };
+ }
+ 
++// The start of the mapping being deserialized. A missing field is reported here, as
++// serde_yaml does: the first key of a block mapping, or the `{` of a flow mapping. Set by
++// [`MappingStartGuard`] when a mapping is entered and restored when it is left, so a nested
++// mapping does not leak its start into the enclosing one.
++thread_local! {
++    static MAPPING_START: Cell<Option<Location>> = const { Cell::new(None) };
++}
++
++// The start of a mapping that has just ended, kept until the enclosing container reads on.
++// Serde buffers an internally tagged enum's mapping and builds the variant only after
++// `deserialize_map` has returned, so its missing field is raised after the mapping ended,
++// when [`MAPPING_START`] already holds the enclosing mapping's start.
++//
++// At the document root this remains available until the root Deserialize call returns.
++thread_local! {
++    static ENDED_MAPPING_START: Cell<Option<Location>> = const { Cell::new(None) };
++}
++
++/// Isolate Serde's error locations when a visitor starts another YAML document on this thread.
++pub(crate) struct DocumentLocationGuard {
++    fallback: Option<Location>,
++    mapping_start: Option<Location>,
++    ended_mapping_start: Option<Location>,
++}
++
++impl DocumentLocationGuard {
++    pub(crate) fn enter() -> Self {
++        Self {
++            fallback: MISSING_FIELD_FALLBACK.take(),
++            mapping_start: MAPPING_START.take(),
++            ended_mapping_start: ENDED_MAPPING_START.take(),
++        }
++    }
++}
++
++impl Drop for DocumentLocationGuard {
++    fn drop(&mut self) {
++        MISSING_FIELD_FALLBACK.set(self.fallback);
++        MAPPING_START.set(self.mapping_start);
++        ENDED_MAPPING_START.set(self.ended_mapping_start);
++    }
++}
++
++/// Restore the enclosing mapping on drop and retain this mapping's start for buffered visitors.
++pub(crate) struct MappingStartGuard {
++    start: Location,
++    prev: Option<Location>,
++}
++
++impl MappingStartGuard {
++    pub(crate) fn new(start: Location) -> Self {
++        ENDED_MAPPING_START.with(|c| c.set(None));
++        let prev = MAPPING_START.with(|c| c.replace(Some(start)));
++        Self { start, prev }
++    }
++}
++
++impl Drop for MappingStartGuard {
++    fn drop(&mut self) {
++        MAPPING_START.with(|c| c.set(self.prev));
++        ENDED_MAPPING_START.set(Some(self.start));
++    }
++}
++
++/// Called when a mapping or sequence reads its next key or element, and when a sequence
++/// ends. A mapping that ended before that point is complete, so a missing field raised later
++/// belongs to the container that read on, not to the ended mapping.
++pub(crate) fn clear_ended_mapping_start() {
++    ENDED_MAPPING_START.with(|c| c.set(None));
++}
++
+ /// RAII guard for [`MISSING_FIELD_FALLBACK`]. Saves the previous value on creation,
+ /// restores it on drop.
+ pub(crate) struct MissingFieldLocationGuard {
+@@ -2798,10 +2869,15 @@ impl de::Error for Error {
+     #[cold]
+     #[inline(never)]
+     fn missing_field(field: &'static str) -> Self {
+-        maybe_attach_fallback_location(Error::SerdeMissingField {
++        let error = Error::SerdeMissingField {
+             field,
+             location: Location::UNKNOWN,
+-        })
++        };
++        let ended = ENDED_MAPPING_START.with(std::cell::Cell::get);
++        match ended.or_else(|| MAPPING_START.with(std::cell::Cell::get)) {
++            Some(start) if start != Location::UNKNOWN => error.with_location(start),
++            _ => maybe_attach_fallback_location(error),
++        }
+     }
+ }
+ 
+diff --git a/src/de/with_deserializer.rs b/src/de/with_deserializer.rs
+index e8f85394fb3f97f67e60ed107e28ee66986b4111..907367472abbd1560418cdcda547d9d329b622e5 100644
+--- a/src/de/with_deserializer.rs
++++ b/src/de/with_deserializer.rs
+@@ -16,6 +16,7 @@ where
+     P: Fn(&Error) -> bool,
+ {
+     let value_res = crate::anchor_store::with_document_scope(|| {
++        let _locations = super::error::DocumentLocationGuard::enter();
+         crate::properties_redaction::with_interp_redaction_scope(|| f(src))
+     });
+     match value_res {
+diff --git a/tests/issue_292_missing_field_location.rs b/tests/issue_292_missing_field_location.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..19572cc58340653fc46bc0450e4bfe5a74683ea3
+--- /dev/null
++++ b/tests/issue_292_missing_field_location.rs
+@@ -0,0 +1,214 @@
++#![cfg(feature = "deserialize")]
++
++//! A missing field is reported at the start of the mapping it is missing from, as
++//! serde_yaml does: the first key of a block mapping, or the `{` of a flow mapping.
++
++use serde::Deserialize;
++use serde::de::DeserializeOwned;
++use serde_saphyr::Error;
++
++#[derive(Debug, Deserialize)]
++#[allow(dead_code)]
++struct Item {
++    name: String,
++    platform: String,
++}
++
++#[derive(Debug, Deserialize)]
++#[allow(dead_code)]
++struct Root {
++    item: Item,
++}
++
++#[derive(Debug, Deserialize)]
++#[allow(dead_code)]
++struct Outer {
++    item: Item,
++    required: u32,
++}
++
++// Serde buffers an internally tagged enum's mapping and builds the variant after
++// `deserialize_map` has returned, so the missing field is raised after that mapping ended.
++#[derive(Debug, Deserialize)]
++#[serde(tag = "type", rename_all = "lowercase")]
++#[allow(dead_code)]
++enum Shape {
++    Rectangle { width: u32, height: u32 },
++}
++
++#[derive(Debug, Deserialize)]
++#[allow(dead_code)]
++struct Shapes {
++    name: String,
++    items: Vec<Shape>,
++}
++
++#[derive(Debug, Deserialize)]
++#[allow(dead_code)]
++struct Drawing {
++    name: String,
++    shape: Shape,
++}
++
++#[track_caller]
++fn missing_field_at<T: DeserializeOwned + std::fmt::Debug>(yaml: &str) -> (u64, u64) {
++    let err = serde_saphyr::from_str::<T>(yaml).expect_err("a field is missing");
++    assert!(
++        matches!(err.without_snippet(), Error::SerdeMissingField { .. }),
++        "{yaml:?}: {err}"
++    );
++    let location = err.location().expect("a missing field has a location");
++    (location.line(), location.column())
++}
++
++#[test]
++fn top_level_block_mapping() {
++    assert_eq!(
++        missing_field_at::<Item>("name: test\nother: 1\nlast: 2\n"),
++        (1, 1)
++    );
++}
++
++#[test]
++fn nested_block_mapping() {
++    assert_eq!(
++        missing_field_at::<Root>("item:\n  name: test\n  other: 1\n  last: 2\n"),
++        (2, 3)
++    );
++}
++
++#[test]
++fn nested_flow_mapping() {
++    assert_eq!(
++        missing_field_at::<Root>("item: {name: test, other: 1}\n"),
++        (1, 7)
++    );
++}
++
++#[test]
++fn mapping_in_a_sequence() {
++    assert_eq!(
++        missing_field_at::<Vec<Item>>("- name: a\n  platform: x\n- name: b\n  other: 1\n"),
++        (3, 3)
++    );
++}
++
++#[test]
++fn outer_mapping_after_a_complete_inner_one() {
++    assert_eq!(
++        missing_field_at::<Outer>("item:\n  name: a\n  platform: b\nlast: 1\n"),
++        (1, 1)
++    );
++}
++
++#[test]
++fn internally_tagged_enum_in_a_sequence() {
++    assert_eq!(
++        missing_field_at::<Shapes>("name: x\nitems:\n  - type: rectangle\n    width: 10\n"),
++        (3, 5)
++    );
++}
++
++#[test]
++fn internally_tagged_enum_as_a_field() {
++    assert_eq!(
++        missing_field_at::<Drawing>("name: x\nshape:\n  type: rectangle\n  width: 10\n"),
++        (3, 3)
++    );
++}
++
++#[derive(Debug, Deserialize)]
++#[allow(dead_code)]
++struct RequiredFirst {
++    required: u32,
++    item: Item,
++}
++
++#[test]
++fn outer_mapping_when_a_complete_inner_one_is_last() {
++    assert_eq!(
++        missing_field_at::<RequiredFirst>("item:\n  name: a\n  platform: b\n"),
++        (1, 1)
++    );
++}
++
++// The start of a mapping that has ended must not outlive the parse that read it, or an
++// unrelated later error would be placed at a line of the previous document.
++#[track_caller]
++fn assert_no_leftover_location() {
++    let error = <Error as serde::de::Error>::missing_field("unrelated");
++    assert!(error.location().is_none(), "{error:?}");
++}
++
++#[test]
++fn completed_parse_does_not_supply_a_later_error_location() {
++    use std::collections::BTreeMap;
++
++    serde_saphyr::from_str::<BTreeMap<String, u32>>("\n\nanswer: 42\n").unwrap();
++    assert_no_leftover_location();
++}
++
++#[test]
++fn completed_nested_parse_does_not_supply_a_later_error_location() {
++    serde_saphyr::from_str::<Drawing>(
++        "name: x\nshape:\n  type: rectangle\n  width: 1\n  height: 2\n",
++    )
++    .unwrap();
++    assert_no_leftover_location();
++}
++
++#[test]
++fn completed_sequence_parse_does_not_supply_a_later_error_location() {
++    serde_saphyr::from_str::<Vec<Item>>("- name: a\n  platform: x\n").unwrap();
++    assert_no_leftover_location();
++}
++
++#[test]
++fn sequence_left_early_does_not_supply_a_later_error_location() {
++    // The tuple visitor stops after one element, before the sequence's end.
++    let _ = serde_saphyr::from_str::<(Item,)>("- name: a\n  platform: x\n- 2\n");
++    assert_no_leftover_location();
++}
++
++#[test]
++fn failed_parse_does_not_supply_a_later_error_location() {
++    let _ = missing_field_at::<Root>("item:\n  name: test\n");
++    assert_no_leftover_location();
++}
++
++#[test]
++fn later_parse_reports_its_own_mapping() {
++    serde_saphyr::from_str::<Shapes>(
++        "name: x\nitems:\n  - type: rectangle\n    width: 1\n    height: 2\n",
++    )
++    .unwrap();
++    assert_eq!(missing_field_at::<Item>("\n\nname: test\n"), (3, 1));
++}
++
++#[test]
++fn internally_tagged_enum_at_document_root() {
++    assert_eq!(
++        missing_field_at::<Shape>("\n\ntype: rectangle\nwidth: 10\n"),
++        (3, 1)
++    );
++    assert_no_leftover_location();
++}
++
++#[test]
++fn parsing_another_document_preserves_the_outer_mapping_start() {
++    fn parse_inner_document() {
++        serde_saphyr::from_str::<Item>("\n\n\nname: test\nplatform: linux\n").unwrap();
++    }
++
++    #[derive(Debug, Deserialize)]
++    #[allow(dead_code)]
++    struct Reentrant {
++        #[serde(default = "parse_inner_document")]
++        defaulted: (),
++        required: u32,
++    }
++
++    // Serde runs the default before it reports the missing required field.
++    assert_eq!(missing_field_at::<Reentrant>("\nother: 1\n"), (2, 1));
++    assert_no_leftover_location();
++}
