@@ -34,7 +34,7 @@ miette = { version = "7", optional = true, features = ["fancy"] }
 validator = { version = ">= 0.11, < 0.22", optional = true, features = ["derive"] }
 
 [features]
-default = ["serialize", "deserialize", "comments", "snippets"]
+default = ["serialize", "deserialize", "comments", "snippets", "encoding"]
 
 # Enables comment capture and emission, including Commented<T> and comment options.
 # The weak dependency feature keeps serialize-only builds independent of the parser.
@@ -43,11 +43,14 @@ comments = ["granit-parser?/comments"]
 # Enables rustc-style annotated source snippet rendering via `annotate-snippets`.
 snippets = ["dep:annotate-snippets"]
 
+# Enables BOM-aware non-UTF-8 reader decoding (UTF-16/UTF-32) via `encoding_rs_io`.
+encoding = ["dep:encoding_rs_io"]
+
 # Enables YAML serialization APIs.
 serialize = ["dep:base64", "dep:num-traits", "dep:zmij", "dep:nohash-hasher"]
 
 # Enables YAML deserialization APIs.
-deserialize = ["dep:num-traits", "dep:granit-parser", "dep:smallvec", "dep:encoding_rs_io"]
+deserialize = ["dep:num-traits", "dep:granit-parser", "dep:smallvec"]
 
 # Enables Serde Serialize/Deserialize impls for serde-saphyr's own configuration,
 # budget, and report types. Disabled by default to avoid compiling serde_derive.
@@ -60,7 +63,7 @@ properties = ["deserialize"]
 include = ["deserialize"]
 
 # Enables the filesystem-backed `SafeFileResolver` for `!include` processing.
-include_fs = ["include"]
+include_fs = ["include", "encoding"]
 
 # Enables integration with the `garde` validation crate.
 garde = ["dep:garde", "deserialize"]
