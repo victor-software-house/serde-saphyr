@@ -291,17 +291,103 @@ fn normalize_prefixed_digits(legacy_octal: bool, digits: &str) -> &str {
     }
 }
 
+/// Minimal float operations needed for YAML scalar parsing and formatting.
+pub(crate) trait YamlFloat: Copy {
+    #[cfg(feature = "deserialize")]
+    const NAN: Self;
+    #[cfg(feature = "deserialize")]
+    const INFINITY: Self;
+    #[cfg(feature = "deserialize")]
+    const NEG_INFINITY: Self;
+
+    #[cfg(feature = "deserialize")]
+    fn is_finite(self) -> bool;
+
+    #[cfg(feature = "serialize")]
+    fn is_nan(self) -> bool;
+    #[cfg(feature = "serialize")]
+    fn is_infinite(self) -> bool;
+    #[cfg(feature = "serialize")]
+    fn is_sign_positive(self) -> bool;
+}
+
+impl YamlFloat for f32 {
+    #[cfg(feature = "deserialize")]
+    const NAN: Self = Self::NAN;
+    #[cfg(feature = "deserialize")]
+    const INFINITY: Self = Self::INFINITY;
+    #[cfg(feature = "deserialize")]
+    const NEG_INFINITY: Self = Self::NEG_INFINITY;
+
+    #[cfg(feature = "deserialize")]
+    #[inline]
+    fn is_finite(self) -> bool {
+        Self::is_finite(self)
+    }
+
+    #[cfg(feature = "serialize")]
+    #[inline]
+    fn is_nan(self) -> bool {
+        Self::is_nan(self)
+    }
+
+    #[cfg(feature = "serialize")]
+    #[inline]
+    fn is_infinite(self) -> bool {
+        Self::is_infinite(self)
+    }
+
+    #[cfg(feature = "serialize")]
+    #[inline]
+    fn is_sign_positive(self) -> bool {
+        Self::is_sign_positive(self)
+    }
+}
+
+impl YamlFloat for f64 {
+    #[cfg(feature = "deserialize")]
+    const NAN: Self = Self::NAN;
+    #[cfg(feature = "deserialize")]
+    const INFINITY: Self = Self::INFINITY;
+    #[cfg(feature = "deserialize")]
+    const NEG_INFINITY: Self = Self::NEG_INFINITY;
+
+    #[cfg(feature = "deserialize")]
+    #[inline]
+    fn is_finite(self) -> bool {
+        Self::is_finite(self)
+    }
+
+    #[cfg(feature = "serialize")]
+    #[inline]
+    fn is_nan(self) -> bool {
+        Self::is_nan(self)
+    }
+
+    #[cfg(feature = "serialize")]
+    #[inline]
+    fn is_infinite(self) -> bool {
+        Self::is_infinite(self)
+    }
+
+    #[cfg(feature = "serialize")]
+    #[inline]
+    fn is_sign_positive(self) -> bool {
+        Self::is_sign_positive(self)
+    }
+}
+
 /// Parse the YAML 1.2 Core spellings of infinity and NaN, with an optional sign.
 #[cfg(feature = "deserialize")]
-fn parse_yaml12_non_finite_float<T: num_traits::Float>(t: &str) -> Option<T> {
+fn parse_yaml12_non_finite_float<T: YamlFloat>(t: &str) -> Option<T> {
     let (negative, unsigned) = match t.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, t.strip_prefix('+').unwrap_or(t)),
     };
     match unsigned {
-        ".nan" | ".NaN" | ".NAN" => Some(T::nan()),
-        ".inf" | ".Inf" | ".INF" if negative => Some(T::neg_infinity()),
-        ".inf" | ".Inf" | ".INF" => Some(T::infinity()),
+        ".nan" | ".NaN" | ".NAN" => Some(T::NAN),
+        ".inf" | ".Inf" | ".INF" if negative => Some(T::NEG_INFINITY),
+        ".inf" | ".Inf" | ".INF" => Some(T::INFINITY),
         _ => None,
     }
 }
@@ -309,8 +395,7 @@ fn parse_yaml12_non_finite_float<T: num_traits::Float>(t: &str) -> Option<T> {
 #[cfg(feature = "deserialize")]
 fn parse_yaml12_finite_float_fallback<T>(t: &str, location: Location) -> Result<T, Error>
 where
-    T: FromStr,
-    T: num_traits::Float,
+    T: FromStr + YamlFloat,
 {
     let value = t.parse::<T>().map_err(|_| Error::InvalidScalar {
         ty: "floating point",
@@ -335,8 +420,7 @@ pub(crate) fn parse_yaml12_float<T>(
     angle_conversions: bool,
 ) -> Result<T, Error>
 where
-    T: FromStr + crate::robotics::FromF64,
-    T: num_traits::Float,
+    T: FromStr + crate::robotics::FromF64 + YamlFloat,
 {
     if angle_conversions {
         return crate::robotics::parse_yaml12_float_angle_converting(s, location, tag);
@@ -356,8 +440,7 @@ pub(crate) fn parse_yaml12_float<T>(
     _angle_conversions: bool,
 ) -> Result<T, Error>
 where
-    T: FromStr,
-    T: num_traits::Float,
+    T: FromStr + YamlFloat,
 {
     let t = yaml_trim(s);
     match parse_yaml12_non_finite_float(t) {
