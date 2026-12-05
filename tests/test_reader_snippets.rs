@@ -1,4 +1,4 @@
-#![cfg(all(feature = "serialize", feature = "deserialize"))]
+#![cfg(all(feature = "serialize", feature = "deserialize", feature = "snippets"))]
 //! Integration tests for snippet rendering with reader-based parsing.
 //!
 //! These tests verify that when parsing YAML from a `std::io::Read` source,

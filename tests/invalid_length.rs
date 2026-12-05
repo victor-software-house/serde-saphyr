@@ -104,6 +104,7 @@ fn alias_errors_expose_the_structured_cause_to_callers_and_formatters() {
         let message = "length 3; expected a tuple of size 2";
         let snippet = error.render_with_formatter(&LengthFormatter);
         assert!(snippet.contains(message), "{snippet}");
+        #[cfg(feature = "snippets")]
         assert!(snippet.contains(" --> "), "{snippet}");
         let plain = error.render_with_options(serde_saphyr::render_options! {
             formatter: &LengthFormatter,

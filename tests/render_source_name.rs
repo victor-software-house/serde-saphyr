@@ -1,5 +1,6 @@
 #![cfg(feature = "deserialize")]
 
+#[cfg(feature = "snippets")]
 use serde::Deserialize;
 use serde_saphyr::{Error, SnippetMode};
 
@@ -9,6 +10,7 @@ fn render(error: &Error, source_name: Option<&str>) -> String {
     })
 }
 
+#[cfg(feature = "snippets")]
 #[test]
 fn string_and_reader_source_names_are_deferred_and_combine_with_line_offsets() {
     for error in [
@@ -65,6 +67,7 @@ fn source_name_does_not_change_plain_rendering() {
     );
 }
 
+#[cfg(feature = "snippets")]
 #[test]
 fn names_escape_control_characters_and_an_empty_name_is_an_explicit_override() {
     let error = serde_saphyr::from_str::<u8>("eighty").unwrap_err();
@@ -80,12 +83,14 @@ fn names_escape_control_characters_and_an_empty_name_is_an_explicit_override() {
     assert!(!rendered.contains("input"), "{rendered}");
 }
 
+#[cfg(feature = "snippets")]
 #[derive(Debug, Deserialize)]
 struct Port {
     #[serde(rename = "port")]
     _port: u16,
 }
 
+#[cfg(feature = "snippets")]
 #[test]
 fn alias_use_and_distinct_failing_value_headers_use_the_override() {
     #[derive(Debug, Deserialize)]
@@ -108,7 +113,7 @@ fn alias_use_and_distinct_failing_value_headers_use_the_override() {
     }
 }
 
-#[cfg(feature = "include")]
+#[cfg(all(feature = "include", feature = "snippets"))]
 #[test]
 fn included_sources_keep_their_names_while_root_and_include_site_use_the_override() {
     use serde_saphyr::{IncludeRequest, IncludeResolveError, InputSource, ResolvedInclude};
@@ -139,7 +144,7 @@ fn included_sources_keep_their_names_while_root_and_include_site_use_the_overrid
     assert!(rendered.contains("article.md:1:7"), "{rendered}");
 }
 
-#[cfg(any(feature = "garde", feature = "validator"))]
+#[cfg(all(feature = "snippets", any(feature = "garde", feature = "validator")))]
 mod validation {
     use super::*;
 

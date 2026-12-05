@@ -61,13 +61,21 @@ hash_map:
     let err = serde_saphyr::from_str::<Cfg>(yaml).expect_err("must fail");
     let rendered = err.to_string();
 
-    // We should render a rustc-like snippet block.
+    // We should render a rustc-like snippet block when snippets are enabled.
+    #[cfg(feature = "snippets")]
+    {
+        assert!(
+            rendered.contains(" -->"),
+            "expected snippet header, got: {rendered}"
+        );
+        assert!(
+            rendered.contains('^'),
+            "expected span marker in snippet, got: {rendered}"
+        );
+    }
+    #[cfg(not(feature = "snippets"))]
     assert!(
-        rendered.contains(" -->"),
-        "expected snippet header, got: {rendered}"
-    );
-    assert!(
-        rendered.contains('^'),
-        "expected span marker in snippet, got: {rendered}"
+        rendered.contains("invalid u64") && rendered.contains("line 5, column 16"),
+        "expected plain error fallback, got: {rendered}"
     );
 }

@@ -24,5 +24,8 @@ fn test_serde_fail() {
 
     // The snippet should point at the unknown key `x`, not the container start.
     assert!(rendered.contains("unknown field `x`"), "{rendered}");
+    #[cfg(feature = "snippets")]
     assert!(rendered.contains("--> <input>:5:9"), "{rendered}");
+    #[cfg(not(feature = "snippets"))]
+    assert!(rendered.contains("line 5, column 9"), "{rendered}");
 }

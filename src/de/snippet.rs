@@ -1,18 +1,24 @@
+#[cfg(feature = "snippets")]
 use std::borrow::Cow;
+#[cfg(feature = "snippets")]
 use std::fmt;
 
+#[cfg(feature = "snippets")]
 use annotate_snippets::{
     AnnotationKind, Level, Renderer, Snippet as AnnotateSnippet, renderer::DecorStyle,
 };
 
 use crate::Location;
+#[cfg(feature = "snippets")]
 use crate::de_error::{display_location, sanitize_message_text};
+#[cfg(feature = "snippets")]
 use crate::localizer::Localizer;
 
 /// Borrowed YAML source information used for snippet rendering.
 ///
 /// This is intentionally lightweight (borrows `&str`s) so we can format errors without
 /// storing the whole YAML input inside error values.
+#[cfg(feature = "snippets")]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SnippetSource<'a> {
     /// The YAML text to render a snippet from.
@@ -37,15 +43,20 @@ pub(crate) enum LineMapping {
 
 struct SnippetWindowRows<'a> {
     relative_row: usize,
+    #[cfg(feature = "snippets")]
     total_lines: usize,
     window_start_row: usize,
+    #[cfg(feature = "snippets")]
     window_end_row: usize,
     window_start_absolute_row: usize,
+    #[cfg(feature = "snippets")]
     window_start: usize,
     window_text: &'a str,
+    #[cfg(feature = "snippets")]
     line_starts: Vec<usize>,
 }
 
+#[cfg(feature = "snippets")]
 impl SnippetWindowRows<'_> {
     fn max_display_row(&self, line_offset: usize) -> usize {
         self.window_start_absolute_row
@@ -55,6 +66,7 @@ impl SnippetWindowRows<'_> {
     }
 }
 
+#[cfg(feature = "snippets")]
 struct SnippetRenderWindow<'a> {
     rows: SnippetWindowRows<'a>,
     error_col: usize,
@@ -119,16 +131,21 @@ fn resolve_window_rows<'a>(
 
     Ok(SnippetWindowRows {
         relative_row,
+        #[cfg(feature = "snippets")]
         total_lines,
         window_start_row,
+        #[cfg(feature = "snippets")]
         window_end_row,
         window_start_absolute_row,
+        #[cfg(feature = "snippets")]
         window_start,
         window_text,
+        #[cfg(feature = "snippets")]
         line_starts,
     })
 }
 
+#[cfg(feature = "snippets")]
 fn resolve_render_window<'a>(
     text: &'a str,
     location: &Location,
@@ -257,9 +274,12 @@ pub(crate) fn crop_source_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "snippets")]
     use crate::localizer::DefaultEnglishLocalizer;
+    #[cfg(feature = "snippets")]
     use std::fmt;
 
+    #[cfg(feature = "snippets")]
     struct SecondarySnippet<'a> {
         text: &'a str,
         location: Location,
@@ -267,12 +287,14 @@ mod tests {
         msg: &'a str,
     }
 
+    #[cfg(feature = "snippets")]
     struct PrimarySnippet<'a> {
         text: &'a str,
         location: Location,
         msg: &'a str,
     }
 
+    #[cfg(feature = "snippets")]
     impl fmt::Display for PrimarySnippet<'_> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             Snippet::new(self.text, "<test>", 8).fmt_or_fallback(
@@ -285,6 +307,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "snippets")]
     impl fmt::Display for SecondarySnippet<'_> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             fmt_snippet_window_offset_or_fallback(
@@ -394,6 +417,7 @@ mod tests {
         assert!(!cropped.contains('\x07'));
     }
 
+    #[cfg(feature = "snippets")]
     #[test]
     fn secondary_snippet_caret_aligns_with_two_digit_line_gutter() {
         let mut text = String::new();
@@ -462,14 +486,17 @@ mod tests {
             .err(),
             Some(5)
         );
-        assert_eq!(
-            resolve_render_window("line", &Location::new(1, 99), LineMapping::Identity).err(),
-            Some(1)
-        );
+        #[cfg(feature = "snippets")]
+        {
+            assert_eq!(
+                resolve_render_window("line", &Location::new(1, 99), LineMapping::Identity).err(),
+                Some(1)
+            );
 
-        let newline =
-            resolve_render_window("a\n", &Location::new(1, 2), LineMapping::Identity).unwrap();
-        assert_eq!(newline.local_start, newline.local_end);
+            let newline =
+                resolve_render_window("a\n", &Location::new(1, 2), LineMapping::Identity).unwrap();
+            assert_eq!(newline.local_start, newline.local_end);
+        }
     }
 
     #[test]
@@ -492,6 +519,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "snippets")]
     #[test]
     fn render_fallbacks_and_secondary_eof_carets_are_stable() {
         assert_eq!(
@@ -556,6 +584,7 @@ mod tests {
         assert!(labeled.contains("^ at eof"));
     }
 
+    #[cfg(feature = "snippets")]
     #[test]
     fn display_line_offsets_keep_primary_and_secondary_carets_on_the_original_text() {
         struct OffsetSnippet {
@@ -612,10 +641,13 @@ mod tests {
 
     #[test]
     fn terminal_cleanliness_covers_ascii_and_c1_controls() {
-        assert!(is_terminal_snippet_clean("clean\n\ttext"));
-        assert!(!is_terminal_snippet_clean("escape\u{1b}"));
-        assert!(!is_terminal_snippet_clean("c1\u{0085}"));
-        assert!(is_terminal_snippet_clean("unicode é"));
+        #[cfg(feature = "snippets")]
+        {
+            assert!(is_terminal_snippet_clean("clean\n\ttext"));
+            assert!(!is_terminal_snippet_clean("escape\u{1b}"));
+            assert!(!is_terminal_snippet_clean("c1\u{0085}"));
+            assert!(is_terminal_snippet_clean("unicode é"));
+        }
 
         let sanitized = sanitize_terminal_snippet_preserve_len("a\u{0085}b".to_owned());
         assert_eq!(sanitized.len(), "a\u{0085}b".len());
@@ -624,32 +656,38 @@ mod tests {
 
     #[test]
     fn crop_and_coordinate_helpers_cover_empty_crlf_and_eof_edges() {
-        assert_eq!(
-            crop_window_text("abc", 1, 1, 1, 0, 0, 1),
-            ("abc".into(), 0, 1)
-        );
+        #[cfg(feature = "snippets")]
+        {
+            assert_eq!(
+                crop_window_text("abc", 1, 1, 1, 0, 0, 1),
+                ("abc".into(), 0, 1)
+            );
 
-        let (normalized, start, end) = crop_window_text("abc\r\n", 1, 1, 4, 0, 3, 3);
-        assert_eq!(normalized, "abc\n");
-        assert_eq!((start, end), (3, 3));
+            let (normalized, start, end) = crop_window_text("abc\r\n", 1, 1, 4, 0, 3, 3);
+            assert_eq!(normalized, "abc\n");
+            assert_eq!((start, end), (3, 3));
 
-        let (trailing, start, end) = crop_window_text("abc\n", 1, 2, 1, 2, 4, 4);
-        assert_eq!(trailing, "abc\n");
-        assert_eq!((start, end), (4, 4));
+            let (trailing, start, end) = crop_window_text("abc\n", 1, 2, 1, 2, 4, 4);
+            assert_eq!(trailing, "abc\n");
+            assert_eq!((start, end), (4, 4));
+        }
 
         assert_eq!(crop_line_by_cols("", 2, 3).0, "");
         assert_eq!(col_to_byte_offset_in_line("abc", 0), None);
         assert_eq!(col_to_byte_offset_in_line("abc", 9), None);
         assert!(line_starts("").is_empty());
-        assert_eq!(line_col_to_byte_offset_with_starts("", &[], 1, 1), None);
-        assert_eq!(line_col_to_byte_offset_with_starts("a", &[0], 0, 1), None);
-        assert_eq!(line_col_to_byte_offset_with_starts("a", &[0], 2, 1), None);
-        assert_eq!(
-            line_col_to_byte_offset_with_starts("a\r\n", &[0, 3], 1, 2),
-            Some(1)
-        );
-        assert_eq!(next_char_boundary("a", 1), None);
-        assert_eq!(next_char_boundary("a", 0), Some(1));
+        #[cfg(feature = "snippets")]
+        {
+            assert_eq!(line_col_to_byte_offset_with_starts("", &[], 1, 1), None);
+            assert_eq!(line_col_to_byte_offset_with_starts("a", &[0], 0, 1), None);
+            assert_eq!(line_col_to_byte_offset_with_starts("a", &[0], 2, 1), None);
+            assert_eq!(
+                line_col_to_byte_offset_with_starts("a\r\n", &[0, 3], 1, 2),
+                Some(1)
+            );
+            assert_eq!(next_char_boundary("a", 1), None);
+            assert_eq!(next_char_boundary("a", 0), Some(1));
+        }
     }
 }
 
@@ -661,6 +699,7 @@ mod tests {
 /// - and horizontal cropping policy (`crop_radius`).
 ///
 /// This is passed by value (Copy) to keep call sites concise and to avoid long argument lists.
+#[cfg(feature = "snippets")]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Snippet<'a> {
     pub(crate) source: SnippetSource<'a>,
@@ -672,6 +711,7 @@ pub(crate) struct Snippet<'a> {
     pub(crate) crop_radius: usize,
 }
 
+#[cfg(feature = "snippets")]
 impl<'a> Snippet<'a> {
     #[inline]
     /// Create a snippet renderer configuration for a full-text source (line numbers start at 1).
@@ -784,6 +824,7 @@ impl<'a> Snippet<'a> {
 
 /// Like [`fmt_snippet_window_or_fallback`], but renders against a text fragment whose line
 /// numbering may be offset.
+#[cfg(feature = "snippets")]
 pub(crate) fn fmt_snippet_window_offset_or_fallback(
     f: &mut fmt::Formatter<'_>,
     location: &Location,
@@ -804,6 +845,7 @@ pub(crate) fn fmt_snippet_window_offset_or_fallback(
     )
 }
 
+#[cfg(feature = "snippets")]
 pub(crate) fn snippet_window_frame_prefix_offset(
     text: &str,
     start_line: usize,
@@ -821,10 +863,12 @@ pub(crate) fn snippet_window_frame_prefix_offset(
     ))
 }
 
+#[cfg(feature = "snippets")]
 fn snippet_window_frame_prefix(gutter_width: usize) -> String {
     format!("{:>gutter_width$} |", "")
 }
 
+#[cfg(feature = "snippets")]
 fn fmt_snippet_window_with_mapping_or_fallback(
     f: &mut fmt::Formatter<'_>,
     location: &Location,
@@ -932,6 +976,7 @@ fn fmt_snippet_window_with_mapping_or_fallback(
 /// Print a message optionally suffixed with a localized location suffix.
 ///
 /// Used as a fallback when snippet rendering is not possible.
+#[cfg(feature = "snippets")]
 fn fmt_with_location(
     f: &mut fmt::Formatter<'_>,
     l10n: &dyn Localizer,
@@ -948,6 +993,7 @@ fn fmt_with_location(
 /// Treats:
 /// - ASCII C0 controls (0x00..=0x1F) and DEL (0x7F) as unsafe (except \n/\t)
 /// - UTF-8 encoded C1 controls U+0080..U+009F (bytes: 0xC2 0x80..=0x9F) as unsafe.
+#[cfg(feature = "snippets")]
 pub(crate) fn is_terminal_snippet_clean(text: &str) -> bool {
     let b = text.as_bytes();
 
@@ -1010,6 +1056,7 @@ pub(crate) fn sanitize_terminal_snippet_preserve_len(s: String) -> String {
 
 struct WindowLine<'a> {
     row: usize,
+    #[cfg(feature = "snippets")]
     line_start_old: usize,
     line: &'a str,
     had_nl: bool,
@@ -1039,6 +1086,7 @@ fn visit_window_lines(
 
         visit(WindowLine {
             row,
+            #[cfg(feature = "snippets")]
             line_start_old: old_pos,
             line,
             had_nl,
@@ -1063,6 +1111,7 @@ fn visit_window_lines(
 /// - Rebases the primary annotation span (`local_start..local_end`) to the new, cropped text.
 /// - Strips a trailing `\r` from each line (CRLF normalization) to avoid column skew and
 ///   terminal rendering issues.
+#[cfg(feature = "snippets")]
 fn crop_window_text(
     window_text: &str,
     window_start_row: usize,
@@ -1172,7 +1221,9 @@ fn crop_window_text(
 /// Used to rebase the annotation span after applying horizontal cropping.
 #[derive(Clone, Copy, Debug)]
 struct LineCrop {
+    #[cfg(feature = "snippets")]
     start_byte: usize,
+    #[cfg(feature = "snippets")]
     prefix_bytes: usize,
 }
 
@@ -1187,7 +1238,9 @@ fn crop_line_by_cols(line: &str, left_col_1: usize, right_col_1: usize) -> (Stri
         return (
             String::new(),
             LineCrop {
+                #[cfg(feature = "snippets")]
                 start_byte: 0,
+                #[cfg(feature = "snippets")]
                 prefix_bytes: 0,
             },
         );
@@ -1197,7 +1250,9 @@ fn crop_line_by_cols(line: &str, left_col_1: usize, right_col_1: usize) -> (Stri
         return (
             line.to_owned(),
             LineCrop {
+                #[cfg(feature = "snippets")]
                 start_byte: 0,
+                #[cfg(feature = "snippets")]
                 prefix_bytes: 0,
             },
         );
@@ -1221,11 +1276,14 @@ fn crop_line_by_cols(line: &str, left_col_1: usize, right_col_1: usize) -> (Stri
         out.push('…');
     }
 
+    #[cfg(feature = "snippets")]
     let prefix_bytes = if left_clipped { '…'.len_utf8() } else { 0 };
     (
         out,
         LineCrop {
+            #[cfg(feature = "snippets")]
             start_byte,
+            #[cfg(feature = "snippets")]
             prefix_bytes,
         },
     )
@@ -1291,6 +1349,7 @@ fn line_starts(source: &str) -> Vec<usize> {
 /// CRLF handling:
 /// - If the line ends with `\r\n`, the `\r` is stripped for column computation so that columns
 ///   match what users typically see (and so that column `len+1` means "EOL before newline").
+#[cfg(feature = "snippets")]
 fn line_col_to_byte_offset_with_starts(
     source: &str,
     starts: &[usize],
@@ -1328,6 +1387,7 @@ fn line_col_to_byte_offset_with_starts(
 /// Return the next UTF-8 character boundary after `start`.
 ///
 /// Used to create a minimal (single-character) span for the primary annotation.
+#[cfg(feature = "snippets")]
 fn next_char_boundary(source: &str, start: usize) -> Option<usize> {
     if start >= source.len() {
         return None;

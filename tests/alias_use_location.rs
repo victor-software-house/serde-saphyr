@@ -135,12 +135,20 @@ fn unknown_alias_use_keeps_the_definition_only_fallback() {
 fn snippet_and_miette_do_not_embed_plain_alias_use_suffixes() {
     let error = parse(SCALAR, false, true);
     let formatter = DefaultMessageFormatter.with_localizer(&Labels);
-    let rendered = error.render_with_formatter(&formatter);
-    assert!(rendered.contains("the value is used here"), "{rendered}");
-    assert!(rendered.contains("defined here"), "{rendered}");
-    assert!(!rendered.contains("[use"), "{rendered}");
-    assert!(!rendered.contains("[definition"), "{rendered}");
-    assert!(!rendered.contains("[failure"), "{rendered}");
+    #[cfg(feature = "snippets")]
+    {
+        let rendered = error.render_with_formatter(&formatter);
+        assert!(rendered.contains("the value is used here"), "{rendered}");
+        assert!(rendered.contains("defined here"), "{rendered}");
+        assert!(!rendered.contains("[use"), "{rendered}");
+        assert!(!rendered.contains("[definition"), "{rendered}");
+        assert!(!rendered.contains("[failure"), "{rendered}");
+    }
+    #[cfg(not(feature = "snippets"))]
+    {
+        let rendered = error.render_with_formatter(&formatter);
+        assert_eq!(rendered, r"invalid u16 [definition 1:10] [use 2:7]\n\u{1b}");
+    }
 
     #[cfg(feature = "miette")]
     {

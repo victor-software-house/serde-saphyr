@@ -77,6 +77,7 @@ fn miette_root_validation_uses_the_localized_label() {
     }
 }
 
+#[cfg(feature = "snippets")]
 #[test]
 fn validation_snippets_use_the_localized_root_label() {
     #[derive(Debug, Deserialize, garde::Validate)]

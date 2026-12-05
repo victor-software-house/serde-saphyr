@@ -226,12 +226,16 @@ fn error_with_snippet_renders_diagnostic_and_preserves_message() {
         rendered.contains("alias references unknown anchor"),
         "rendered output must include the original message.\nrendered: {rendered}"
     );
+    #[cfg(feature = "snippets")]
     assert!(
         rendered.contains("<input>:1:1"),
         "rendered output should include origin and coordinates.\nrendered: {rendered}"
     );
+    #[cfg(not(feature = "snippets"))]
+    assert_eq!(rendered, plain);
 }
 
+#[cfg(feature = "snippets")]
 #[test]
 fn with_snippet_enabled_by_default_in_from_str() {
     let yaml = "*missing";
@@ -312,9 +316,15 @@ fn with_snippet_only_contains_lines_near_error() {
         Error::WithSnippet { regions, .. } => {
             // The error stores only a cropped source window; snippet formatting is deferred.
             let rendered = err.to_string();
+            #[cfg(feature = "snippets")]
             assert!(
                 rendered.contains("<input>"),
                 "expected snippet output header, got: {rendered}"
+            );
+            #[cfg(not(feature = "snippets"))]
+            assert!(
+                rendered.contains("unknown anchor"),
+                "expected plain message fallback, got: {rendered}"
             );
 
             // Core requirement: snippet should NOT include content far away from the error.
@@ -336,6 +346,7 @@ fn with_snippet_only_contains_lines_near_error() {
     }
 }
 
+#[cfg(feature = "snippets")]
 #[test]
 fn with_snippet_enabled_for_from_slice_with_options() {
     let yaml = "*missing";
@@ -371,6 +382,7 @@ fn render_with_custom_message_formatter_affects_output() {
         custom.contains("CUSTOM_MESSAGE"),
         "expected custom message in rendered output.\nrendered: {custom}"
     );
+    #[cfg(feature = "snippets")]
     assert!(
         custom.contains("<input>"),
         "expected snippet output to still be present.\nrendered: {custom}"

@@ -33,7 +33,7 @@ fn render_to_appends_with_options(#[case] snippets: SnippetMode) {
         output,
         format!("prefix: {}", error.render_with_options(options))
     );
-    if snippets == SnippetMode::Off {
+    if snippets == SnippetMode::Off || !cfg!(feature = "snippets") {
         assert_eq!(output, "prefix: custom error at line 10, column 1");
     } else {
         assert!(output.contains("custom error"), "{output}");
