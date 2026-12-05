@@ -12,7 +12,7 @@ Drop-When: Upstream serde-saphyr deserialize_str stops calling Display on a visi
  create mode 100644 tests/borrowed_str_error_variant.rs
 
 diff --git a/src/de/deserializer.rs b/src/de/deserializer.rs
-index bbd8d68c9754771e0efb1b2653676f16547fecfb..0b357ebcf243939fae5b8cf0d198631862743a0b 100644
+index d4c635ae95bfec55c8b2eece23adc35d43bf2bd1..b68d3bc25fb44c825c06aee7504f718e2fb64733 100644
 --- a/src/de/deserializer.rs
 +++ b/src/de/deserializer.rs
 @@ -180,6 +180,15 @@ fn remembers_seen_keys(cfg: &Cfg) -> bool {
@@ -31,7 +31,7 @@ index bbd8d68c9754771e0efb1b2653676f16547fecfb..0b357ebcf243939fae5b8cf0d1986318
  /// Whether `V` is Serde's private visitor for buffering an arbitrary value as
  /// `Content`, as used by `#[serde(untagged)]` and `#[serde(flatten)]`.
  ///
-@@ -1267,7 +1276,7 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
+@@ -1290,7 +1299,7 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
                          visitor.visit_string(self.take_string_scalar()?);
                      return match res {
                          Ok(v) => Ok(v),
@@ -40,8 +40,8 @@ index bbd8d68c9754771e0efb1b2653676f16547fecfb..0b357ebcf243939fae5b8cf0d1986318
                              Error::cannot_borrow_transformed(TransformReason::ParserReturnedOwned)
                                  .with_location(view.location),
                          ),
-@@ -1313,14 +1322,10 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
-         });
+@@ -1336,14 +1345,10 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
+             with_scalar_redaction(redaction_ctx, || visitor.visit_string(value.into_owned()));
          match res {
              Ok(v) => Ok(v),
 -            Err(err) => {

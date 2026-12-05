@@ -1,5 +1,6 @@
 use crate::Location;
 use crate::budget::BudgetBreach;
+#[cfg(feature = "snippets")]
 use crate::de_snippet::{
     fmt_snippet_window_offset_or_fallback, snippet_window_frame_prefix_offset,
 };
@@ -9,6 +10,8 @@ use crate::location::Locations;
 use crate::parse_scalars::{
     parse_int_signed, parse_yaml11_bool, parse_yaml12_float, scalar_is_nullish,
 };
+#[cfg(all(feature = "snippets", any(feature = "garde", feature = "validator")))]
+use crate::path_map::format_path_with_resolved_leaf;
 #[cfg(feature = "garde")]
 use crate::path_map::path_key_from_garde;
 use crate::properties_redaction::{
@@ -18,14 +21,15 @@ use crate::tags::SfTag;
 #[cfg(any(feature = "garde", feature = "validator"))]
 use crate::{
     localizer::ExternalMessage,
-    path_map::{PathKey, PathMap, format_path_with_resolved_leaf},
+    path_map::{PathKey, PathMap},
 };
+#[cfg(feature = "snippets")]
 use annotate_snippets::Level;
 use granit_parser::{ErrorKind, ScalarStyle, ScanError};
 use serde_core::de::{self};
 use std::borrow::Cow;
 use std::cell::Cell;
-#[cfg(any(feature = "garde", feature = "validator"))]
+#[cfg(all(feature = "snippets", any(feature = "garde", feature = "validator")))]
 use std::collections::HashSet;
 use std::fmt;
 
@@ -266,7 +270,10 @@ pub struct RenderOptions<'a> {
     ///     source_name: Some("article.md"),
     /// };
     /// let rendered = err.render_with_options(options);
+    /// # #[cfg(feature = "snippets")]
     /// assert!(rendered.contains("article.md:10000:1"));
+    /// # #[cfg(not(feature = "snippets"))]
+    /// # assert!(rendered.contains("line 10000, column 1"));
     /// assert_eq!(err.location().unwrap().line(), 1);
     /// ```
     pub line_offset: u64,
@@ -315,6 +322,7 @@ impl<'a> RenderOptions<'a> {
 
 /// Choose the displayed name using the snippet's source identity, rather than its
 /// filename: a root and an included source can legitimately have the same name.
+#[cfg(feature = "snippets")]
 fn display_source_name<'a>(
     location: Location,
     recorded_name: &'a str,
@@ -424,6 +432,7 @@ impl CroppedRegion {
         }
     }
 
+    #[cfg(feature = "snippets")]
     fn snippet<'a>(
         &'a self,
         crop_radius: usize,
@@ -442,6 +451,7 @@ impl CroppedRegion {
         .with_line_offset(options.line_offset)
     }
 
+    #[cfg(feature = "snippets")]
     fn covers_exact_source(&self, location: &Location) -> bool {
         if location == &Location::UNKNOWN {
             return false;
@@ -450,11 +460,13 @@ impl CroppedRegion {
         source_id != 0 && self.location.source_id() == source_id && self.covers_line(location)
     }
 
+    #[cfg(feature = "snippets")]
     fn covers_line(&self, location: &Location) -> bool {
         let line = location.line as usize;
         self.start_line <= line && line <= self.end_line
     }
 
+    #[cfg(feature = "snippets")]
     fn covers(&self, location: &Location) -> bool {
         if location == &Location::UNKNOWN {
             return false;
@@ -790,6 +802,77 @@ pub(crate) fn redact_issue(issue: ValidationIssue) -> ValidationIssue {
 // The guard saves/restores the previous value on drop for correct nesting.
 thread_local! {
     static MISSING_FIELD_FALLBACK: Cell<Option<Location>> = const { Cell::new(None) };
+}
+
+// The start of the mapping being deserialized. A missing field is reported here, as
+// serde_yaml does: the first key of a block mapping, or the `{` of a flow mapping. Set by
+// [`MappingStartGuard`] when a mapping is entered and restored when it is left, so a nested
+// mapping does not leak its start into the enclosing one.
+thread_local! {
+    static MAPPING_START: Cell<Option<Location>> = const { Cell::new(None) };
+}
+
+// The start of a mapping that has just ended, kept until the enclosing container reads on.
+// Serde buffers an internally tagged enum's mapping and builds the variant only after
+// `deserialize_map` has returned, so its missing field is raised after the mapping ended,
+// when [`MAPPING_START`] already holds the enclosing mapping's start.
+//
+// At the document root this remains available until the root Deserialize call returns.
+thread_local! {
+    static ENDED_MAPPING_START: Cell<Option<Location>> = const { Cell::new(None) };
+}
+
+/// Isolate Serde's error locations when a visitor starts another YAML document on this thread.
+pub(crate) struct DocumentLocationGuard {
+    fallback: Option<Location>,
+    mapping_start: Option<Location>,
+    ended_mapping_start: Option<Location>,
+}
+
+impl DocumentLocationGuard {
+    pub(crate) fn enter() -> Self {
+        Self {
+            fallback: MISSING_FIELD_FALLBACK.take(),
+            mapping_start: MAPPING_START.take(),
+            ended_mapping_start: ENDED_MAPPING_START.take(),
+        }
+    }
+}
+
+impl Drop for DocumentLocationGuard {
+    fn drop(&mut self) {
+        MISSING_FIELD_FALLBACK.set(self.fallback);
+        MAPPING_START.set(self.mapping_start);
+        ENDED_MAPPING_START.set(self.ended_mapping_start);
+    }
+}
+
+/// Restore the enclosing mapping on drop and retain this mapping's start for buffered visitors.
+pub(crate) struct MappingStartGuard {
+    start: Location,
+    prev: Option<Location>,
+}
+
+impl MappingStartGuard {
+    pub(crate) fn new(start: Location) -> Self {
+        ENDED_MAPPING_START.with(|c| c.set(None));
+        let prev = MAPPING_START.with(|c| c.replace(Some(start)));
+        Self { start, prev }
+    }
+}
+
+impl Drop for MappingStartGuard {
+    fn drop(&mut self) {
+        MAPPING_START.with(|c| c.set(self.prev));
+        ENDED_MAPPING_START.set(Some(self.start));
+    }
+}
+
+/// Called when a mapping or sequence reads its next key or element, and when a sequence
+/// ends. A mapping that ended before that point is complete, so a missing field raised later
+/// belongs to the container that read on, not to the ended mapping.
+pub(crate) fn clear_ended_mapping_start() {
+    ENDED_MAPPING_START.with(|c| c.set(None));
 }
 
 /// RAII guard for [`MISSING_FIELD_FALLBACK`]. Saves the previous value on creation,
@@ -1502,6 +1585,14 @@ impl Error {
         )
     }
 
+    /// The budget breach behind this error, including through alias or snippet wrappers.
+    pub(crate) fn budget_breach(&self) -> Option<&BudgetBreach> {
+        match original_error(self) {
+            Error::Budget { breach, .. } => Some(breach),
+            _ => None,
+        }
+    }
+
     /// Render this error using the built-in developer formatter.
     ///
     /// This is the deferred-rendering entrypoint. It is equivalent to `Display`/`to_string()`
@@ -1545,7 +1636,10 @@ impl Error {
     ///     source_name: Some("config.yaml"),
     /// })?;
     /// assert!(output.starts_with("invalid configuration: "));
+    /// # #[cfg(feature = "snippets")]
     /// assert!(output.contains("config.yaml:1:1"));
+    /// # #[cfg(not(feature = "snippets"))]
+    /// # assert!(output.contains("line 1, column 1"));
     /// # Ok::<(), std::fmt::Error>(())
     /// ```
     pub fn render_to<W: fmt::Write + ?Sized>(
@@ -2093,6 +2187,7 @@ fn fmt_error_plain_with_formatter(
     Ok(())
 }
 
+#[cfg(feature = "snippets")]
 fn pick_cropped_region<'a>(
     regions: &'a [CroppedRegion],
     location: &Location,
@@ -2125,6 +2220,7 @@ fn pick_cropped_region<'a>(
         .or_else(|| regions.first())
 }
 
+#[cfg(feature = "snippets")]
 fn writeln_anchor_intro(
     f: &mut fmt::Formatter<'_>,
     l10n: &dyn Localizer,
@@ -2180,6 +2276,16 @@ impl fmt::Display for RenderDisplay<'_> {
     }
 }
 
+#[cfg(not(feature = "snippets"))]
+fn fmt_error_rendered(
+    f: &mut fmt::Formatter<'_>,
+    err: &Error,
+    options: RenderOptions<'_>,
+) -> fmt::Result {
+    fmt_error_plain_with_formatter(f, err, options.formatter, options.line_offset)
+}
+
+#[cfg(feature = "snippets")]
 fn fmt_error_rendered(
     f: &mut fmt::Formatter<'_>,
     err: &Error,
@@ -2395,7 +2501,7 @@ impl fmt::Debug for Error {
     }
 }
 
-#[cfg(any(feature = "garde", feature = "validator"))]
+#[cfg(all(feature = "snippets", any(feature = "garde", feature = "validator")))]
 fn fmt_validation_error_with_snippets_offset(
     f: &mut fmt::Formatter<'_>,
     options: RenderOptions<'_>,
@@ -2528,7 +2634,7 @@ fn fmt_validation_error_with_snippets_offset(
     Ok(())
 }
 
-#[cfg(any(feature = "garde", feature = "validator"))]
+#[cfg(all(feature = "snippets", any(feature = "garde", feature = "validator")))]
 fn fmt_error_with_snippets_offset(
     f: &mut fmt::Formatter<'_>,
     err: &Error,
@@ -2763,10 +2869,15 @@ impl de::Error for Error {
     #[cold]
     #[inline(never)]
     fn missing_field(field: &'static str) -> Self {
-        maybe_attach_fallback_location(Error::SerdeMissingField {
+        let error = Error::SerdeMissingField {
             field,
             location: Location::UNKNOWN,
-        })
+        };
+        let ended = ENDED_MAPPING_START.with(std::cell::Cell::get);
+        match ended.or_else(|| MAPPING_START.with(std::cell::Cell::get)) {
+            Some(start) if start != Location::UNKNOWN => error.with_location(start),
+            _ => maybe_attach_fallback_location(error),
+        }
     }
 }
 
@@ -2853,7 +2964,7 @@ mod tests {
         assert!(!rendered.contains('\n'));
     }
 
-    #[cfg(any(feature = "garde", feature = "validator"))]
+    #[cfg(all(feature = "snippets", any(feature = "garde", feature = "validator")))]
     #[rstest::rstest]
     #[case::reference_only(Location::new(10, 8), Location::UNKNOWN)]
     #[case::definition_only(Location::UNKNOWN, Location::new(10, 8))]
@@ -3061,6 +3172,7 @@ mod tests {
             "{snippet:?}"
         );
         assert!(snippet.contains(r"field\n\u{1b}"), "{snippet:?}");
+        #[cfg(feature = "snippets")]
         assert!(
             snippet.contains('\n'),
             "renderer-owned snippet layout should retain newlines: {snippet:?}"
@@ -3361,6 +3473,7 @@ mod tests {
             assert_eq!(err.render(), expected);
             let wrapped = err.with_snippet("base: &b\n  port: eighty\ncopy: *b\n", 64);
             let rendered = wrapped.render();
+            #[cfg(feature = "snippets")]
             if defined_location == Location::UNKNOWN {
                 assert_eq!(rendered, expected);
             } else {
@@ -3368,6 +3481,8 @@ mod tests {
                 assert!(rendered.contains("the error occurred here"), "{rendered}");
                 assert!(!rendered.contains("included from here"), "{rendered}");
             }
+            #[cfg(not(feature = "snippets"))]
+            assert_eq!(rendered, expected);
         }
     }
 
@@ -3490,18 +3605,21 @@ mod tests {
             rendered.contains("custom validation failed"),
             "expected validation message, got: {rendered}"
         );
-        assert!(
-            rendered.contains("for `parent.child.value`"),
-            "expected original validation path, got: {rendered}"
-        );
-        assert!(
-            rendered.contains("line 1 column 1"),
-            "expected ancestor location, got: {rendered}"
-        );
-        assert!(
-            rendered.contains("1 | parent:"),
-            "expected snippet around ancestor path, got: {rendered}"
-        );
+        #[cfg(feature = "snippets")]
+        {
+            assert!(
+                rendered.contains("for `parent.child.value`"),
+                "expected original validation path, got: {rendered}"
+            );
+            assert!(
+                rendered.contains("line 1 column 1"),
+                "expected ancestor location, got: {rendered}"
+            );
+            assert!(
+                rendered.contains("1 | parent:"),
+                "expected snippet around ancestor path, got: {rendered}"
+            );
+        }
     }
 
     #[test]
@@ -3532,6 +3650,7 @@ mod tests {
         assert!(rendered.contains("CUSTOM: original"));
     }
 
+    #[cfg(feature = "snippets")]
     #[test]
     #[allow(deprecated)] // Populates the legacy msg field when constructing an alias error.
     fn alias_error_dual_snippet_rendering() {

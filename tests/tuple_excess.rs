@@ -49,7 +49,13 @@ fn nested_tuple_excess_reports_invalid_length() {
             err.without_snippet().to_string(),
             "invalid length 3, expected a tuple of size 2 at line 1, column 1"
         );
+        #[cfg(feature = "snippets")]
         assert!(err.to_string().contains(" --> "), "{err}");
+        #[cfg(not(feature = "snippets"))]
+        assert_eq!(
+            err.to_string(),
+            "invalid length 3, expected a tuple of size 2 at line 1, column 1"
+        );
     }
 }
 

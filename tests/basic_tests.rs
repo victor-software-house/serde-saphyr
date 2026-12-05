@@ -207,13 +207,21 @@ plain
         ));
 
         let rendered = err.to_string();
+        #[cfg(feature = "snippets")]
+        {
+            assert!(
+                rendered.contains("--> <input>:1:1"),
+                "expected snippet location, got: {rendered}"
+            );
+            assert!(
+                rendered.contains('@'),
+                "expected offending input in snippet, got: {rendered}"
+            );
+        }
+        #[cfg(not(feature = "snippets"))]
         assert!(
-            rendered.contains("--> <input>:1:1"),
-            "expected snippet location, got: {rendered}"
-        );
-        assert!(
-            rendered.contains('@'),
-            "expected offending input in snippet, got: {rendered}"
+            rendered.contains("line 1, column 1"),
+            "expected plain location fallback, got: {rendered}"
         );
     }
 

@@ -31,6 +31,8 @@ description = "Format, lint, test every upstream feature set, and package the cr
 run = [
   "cargo fmt --all -- --check",
   "cargo clippy --locked --all-targets --all-features -- -D warnings",
+  "cargo clippy --locked --all-targets --no-default-features --features deserialize -- -D warnings",
+  "cargo clippy --locked --lib --no-default-features --features serialize -- -D warnings",
   "cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets --all-features -- -D warnings",
   "cargo test --locked --doc --all-features",
   "cargo test --locked --all-features --examples",
@@ -39,6 +41,7 @@ run = [
   "cargo test --locked --features miette",
   "cargo test --locked --features garde,validator,miette,figment,robotics",
   "cargo test --locked --no-default-features --features serialize,deserialize",
+  "cargo test --locked --no-default-features --features deserialize",
   "cargo test --locked --no-default-features --features deserialize,granit-parser/comments --test without_comments",
   "cargo test --locked --no-default-features --features include,granit-parser/comments --test without_comments",
   "cargo test --locked --features huge_documents",

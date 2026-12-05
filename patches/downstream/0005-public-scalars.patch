@@ -6,20 +6,20 @@ Downstream-Reason: Make the YAML 1.2 scalar rules the deserializer applies calla
 Upstream-Status: not-submitted
 Drop-When: Upstream serde-saphyr exposes its scalar resolution.
 ---
- src/de/deserializer.rs             |  351 +++++-----------------
+ src/de/deserializer.rs             |  359 +++++-----------------
  src/de/mod.rs                      |    2 
- src/de/scalars.rs                  |  573 ++++++++++++++++++++++++++++++++++++
+ src/de/scalars.rs                  |  579 ++++++++++++++++++++++++++++++++++++
  src/de/tags.rs                     |   13 +
  src/lib.rs                         |    2 
  tests/fixtures/public_scalars.json |  282 ++++++++++++++++++
- tests/public_scalars.rs            |  458 +++++++++++++++++++++++++++++
- 7 files changed, 1407 insertions(+), 274 deletions(-)
+ tests/public_scalars.rs            |  458 ++++++++++++++++++++++++++++
+ 7 files changed, 1413 insertions(+), 282 deletions(-)
  create mode 100644 src/de/scalars.rs
  create mode 100644 tests/fixtures/public_scalars.json
  create mode 100644 tests/public_scalars.rs
 
 diff --git a/src/de/deserializer.rs b/src/de/deserializer.rs
-index bfebd8518dd06c962f7e68d0aba61f7a1d9bdf8e..0405178c2a388385c4d3d58b1c811a579635ba04 100644
+index d5607f1079d337f349c31c8b0023cb0d798e403f..f0450fc4e72f8c5da83eed2b6790c530c2af158a 100644
 --- a/src/de/deserializer.rs
 +++ b/src/de/deserializer.rs
 @@ -21,7 +21,7 @@ use super::key_nodes::{
@@ -44,7 +44,7 @@ index bfebd8518dd06c962f7e68d0aba61f7a1d9bdf8e..0405178c2a388385c4d3d58b1c811a57
  #[cfg(any(feature = "garde", feature = "validator"))]
  use crate::location::Locations;
 -use crate::parse_scalars::{
--    leading_zero_decimal, maybe_not_string, parse_int_signed, parse_int_unsigned,
+-    is_signed_nan, leading_zero_decimal, maybe_not_string, parse_int_signed, parse_int_unsigned,
 -    parse_yaml11_bool, parse_yaml12_bool, parse_yaml12_float, scalar_is_null, scalar_is_nullish,
 -    try_parse_float_incl_overflow, yaml_trim,
 -};
@@ -52,7 +52,7 @@ index bfebd8518dd06c962f7e68d0aba61f7a1d9bdf8e..0405178c2a388385c4d3d58b1c811a57
  
  struct TupleLenExpected {
      len: usize,
-@@ -450,26 +447,7 @@ impl<'de, 'e> YamlDeserializer<'de, 'e> {
+@@ -467,26 +464,7 @@ impl<'de, 'e> YamlDeserializer<'de, 'e> {
          ty: &'static str,
          location: Location,
      ) -> Result<(), Error> {
@@ -80,7 +80,7 @@ index bfebd8518dd06c962f7e68d0aba61f7a1d9bdf8e..0405178c2a388385c4d3d58b1c811a57
      }
  
      /// Construct a new streaming deserializer over an `Events` source.
-@@ -619,56 +597,7 @@ impl<'de, 'e> YamlDeserializer<'de, 'e> {
+@@ -636,56 +614,7 @@ impl<'de, 'e> YamlDeserializer<'de, 'e> {
      /// is not valid UTF-8.
      fn take_string_scalar(&mut self) -> Result<String, Error> {
          let (value, tag, location) = self.take_scalar_event()?;
@@ -138,7 +138,7 @@ index bfebd8518dd06c962f7e68d0aba61f7a1d9bdf8e..0405178c2a388385c4d3d58b1c811a57
      }
  
      /// Expect a sequence start and consume it, or error otherwise.
-@@ -945,130 +874,35 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
+@@ -962,134 +891,35 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
              return YamlDeserializer::new(&mut replay, self.cfg).deserialize_map(visitor);
          }
  
@@ -234,7 +234,11 @@ index bfebd8518dd06c962f7e68d0aba61f7a1d9bdf8e..0405178c2a388385c4d3d58b1c811a57
 -            let t = yaml_trim(&effective);
 -            // Preserve selected spellings before either numeric parser can consume
 -            // them. Explicit numeric tags have already dispatched above.
--            if (self.cfg.leading_zero_numbers_as_strings && leading_zero_decimal(t))
+-            let unsigned = t.strip_prefix(['+', '-']).unwrap_or(t);
+-            let uppercase_radix = matches!(unsigned.as_bytes(), [b'0', b'X' | b'O' | b'B', ..]);
+-            if uppercase_radix
+-                || is_signed_nan(t)
+-                || (self.cfg.leading_zero_numbers_as_strings && leading_zero_decimal(t))
 -                || (self.cfg.underscored_numbers_as_strings && t.contains('_'))
 -            {
 -                return match effective {
@@ -293,7 +297,7 @@ index bfebd8518dd06c962f7e68d0aba61f7a1d9bdf8e..0405178c2a388385c4d3d58b1c811a57
              };
          }
  
-@@ -1106,108 +940,82 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
+@@ -1127,108 +957,82 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
      /// Flow: scalar text → `Visitor::visit_bool`.
      fn deserialize_bool<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value, Self::Error> {
          let (s, tag, location) = self.take_scalar_cow_event()?;
@@ -415,12 +419,14 @@ index bfebd8518dd06c962f7e68d0aba61f7a1d9bdf8e..0405178c2a388385c4d3d58b1c811a57
          visitor.visit_f64(v)
      }
  
-@@ -1263,19 +1071,23 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
+@@ -1284,21 +1088,23 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
              Some(view) => {
-                 // Check for null - not valid for string deserialization. A deliberately
-                 // substituted ${...} that resolved to "" stays a string, not null.
+                 // Plain null-like text requires opt-in for string targets; explicit
+                 // null tags remain errors. An interpolated "" stays a string.
 -                if (view.tag == SfTag::Null
--                    || (!view.interpolated && scalar_is_nullish(&view.effective, &view.style)))
+-                    || (!self.cfg.null_as_string
+-                        && !view.interpolated
+-                        && scalar_is_nullish(&view.effective, &view.style)))
 -                    && !view.tag.forces_string()
 -                {
 -                    let loc = view.location;
@@ -452,7 +458,7 @@ index bfebd8518dd06c962f7e68d0aba61f7a1d9bdf8e..0405178c2a388385c4d3d58b1c811a57
                  }
  
                  if view.tag == SfTag::Binary && !self.cfg.ignore_binary_tag_for_string {
-@@ -1290,13 +1102,7 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
+@@ -1313,13 +1119,7 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
                          Err(err) => Err(err),
                      };
                  }
@@ -467,12 +473,14 @@ index bfebd8518dd06c962f7e68d0aba61f7a1d9bdf8e..0405178c2a388385c4d3d58b1c811a57
  
                  view
              }
-@@ -1349,31 +1155,28 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
+@@ -1373,33 +1173,28 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
          let view = if let Some(view) = self.peek_scalar_view()? {
-             // If explicitly tagged as null, or plain null-like, this is not a valid String.
-             // A ${...} that the user deliberately substituted to "" is a legitimate string.
+             // Plain null-like text requires opt-in; explicit null tags remain errors.
+             // A ${...} deliberately substituted to "" is a legitimate string.
 -            if (view.tag == SfTag::Null
--                || (!view.interpolated && scalar_is_nullish(&view.effective, &view.style)))
+-                || (!self.cfg.null_as_string
+-                    && !view.interpolated
+-                    && scalar_is_nullish(&view.effective, &view.style)))
 -                && !view.tag.forces_string()
 -            {
 -                // Consume the scalar to anchor the error at the correct location.
@@ -531,10 +539,10 @@ index 4e0939b720d3e01ae2b5e6f8044b93946b2a9da8..1b94921244d140aac1ec47d832c33bd0
  pub(crate) mod tags;
 diff --git a/src/de/scalars.rs b/src/de/scalars.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..e409e79b3c374b1639ea811fd38280ff1d363760
+index 0000000000000000000000000000000000000000..1d701866b263e364d1d39690ff197165da692d46
 --- /dev/null
 +++ b/src/de/scalars.rs
-@@ -0,0 +1,573 @@
+@@ -0,0 +1,579 @@
 +//! The YAML 1.2 scalar rules the deserializer applies, for scalars that something other than the
 +//! deserializer holds, such as the nodes [`located::read`](crate::located::read) returns.
 +//!
@@ -544,7 +552,7 @@ index 0000000000000000000000000000000000000000..e409e79b3c374b1639ea811fd38280ff
 +//! The deserializer calls the same functions, so an answer here is the answer
 +//! [`from_str_with_options`](crate::from_str_with_options) acts on.
 +//!
-+//! The rules read these [`Options`]: `strict_booleans`, `legacy_octal_numbers`,
++//! The rules read these [`Options`]: `strict_booleans`, `null_as_string`, `legacy_octal_numbers`,
 +//! `leading_zero_numbers_as_strings`, `underscored_numbers_as_strings`,
 +//! `ignore_binary_tag_for_string`, `no_schema`, `non_finite_float_policy` (and the older
 +//! `reject_non_finite_typeless_float`), and `angle_conversions`. Property interpolation is a
@@ -579,7 +587,7 @@ index 0000000000000000000000000000000000000000..e409e79b3c374b1639ea811fd38280ff
 +use super::{Error, Options};
 +use crate::location::Location;
 +use crate::parse_scalars::{
-+    leading_zero_decimal, maybe_not_string, parse_int_signed, parse_int_unsigned,
++    is_signed_nan, leading_zero_decimal, maybe_not_string, parse_int_signed, parse_int_unsigned,
 +    parse_yaml11_bool, parse_yaml12_bool, parse_yaml12_float, scalar_is_null, scalar_is_nullish,
 +    try_parse_float_incl_overflow, yaml_trim,
 +};
@@ -917,7 +925,9 @@ index 0000000000000000000000000000000000000000..e409e79b3c374b1639ea811fd38280ff
 +    if tag.forces_string() {
 +        return None;
 +    }
-+    if tag == SfTag::Null || (!interpolated && scalar_is_nullish(value, &style)) {
++    if tag == SfTag::Null
++        || (!cfg.null_as_string && !interpolated && scalar_is_nullish(value, &style))
++    {
 +        Some(TextRefusal::Null)
 +    } else if cfg.no_schema && maybe_not_string(value, &style, cfg.strict_booleans) {
 +        Some(TextRefusal::QuotingRequired)
@@ -1082,7 +1092,11 @@ index 0000000000000000000000000000000000000000..e409e79b3c374b1639ea811fd38280ff
 +    let t = yaml_trim(&value);
 +    // Preserve selected spellings before either numeric parser can consume them. Explicit
 +    // numeric tags have already dispatched above.
-+    if (cfg.leading_zero_numbers_as_strings && leading_zero_decimal(t))
++    let unsigned = t.strip_prefix(['+', '-']).unwrap_or(t);
++    let uppercase_radix = matches!(unsigned.as_bytes(), [b'0', b'X' | b'O' | b'B', ..]);
++    if uppercase_radix
++        || is_signed_nan(t)
++        || (cfg.leading_zero_numbers_as_strings && leading_zero_decimal(t))
 +        || (cfg.underscored_numbers_as_strings && t.contains('_'))
 +    {
 +        return Ok(Inferred::String(value));

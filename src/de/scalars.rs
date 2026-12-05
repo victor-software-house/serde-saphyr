@@ -7,7 +7,7 @@
 //! The deserializer calls the same functions, so an answer here is the answer
 //! [`from_str_with_options`](crate::from_str_with_options) acts on.
 //!
-//! The rules read these [`Options`]: `strict_booleans`, `legacy_octal_numbers`,
+//! The rules read these [`Options`]: `strict_booleans`, `null_as_string`, `legacy_octal_numbers`,
 //! `leading_zero_numbers_as_strings`, `underscored_numbers_as_strings`,
 //! `ignore_binary_tag_for_string`, `no_schema`, `non_finite_float_policy` (and the older
 //! `reject_non_finite_typeless_float`), and `angle_conversions`. Property interpolation is a
@@ -42,7 +42,7 @@ use super::tags::SfTag;
 use super::{Error, Options};
 use crate::location::Location;
 use crate::parse_scalars::{
-    leading_zero_decimal, maybe_not_string, parse_int_signed, parse_int_unsigned,
+    is_signed_nan, leading_zero_decimal, maybe_not_string, parse_int_signed, parse_int_unsigned,
     parse_yaml11_bool, parse_yaml12_bool, parse_yaml12_float, scalar_is_null, scalar_is_nullish,
     try_parse_float_incl_overflow, yaml_trim,
 };
@@ -380,7 +380,9 @@ pub(super) fn text_refusal(
     if tag.forces_string() {
         return None;
     }
-    if tag == SfTag::Null || (!interpolated && scalar_is_nullish(value, &style)) {
+    if tag == SfTag::Null
+        || (!cfg.null_as_string && !interpolated && scalar_is_nullish(value, &style))
+    {
         Some(TextRefusal::Null)
     } else if cfg.no_schema && maybe_not_string(value, &style, cfg.strict_booleans) {
         Some(TextRefusal::QuotingRequired)
@@ -457,18 +459,31 @@ pub(super) fn precheck(
     Ok(Plan::Read)
 }
 
+/// What `deserialize_any` visits for a scalar, including 128-bit integers that do not fit in
+/// 64-bit signed or unsigned integers.
+pub(super) enum AnyInferred<'a> {
+    Null,
+    Bool(bool),
+    Signed(i64),
+    Unsigned(u64),
+    Signed128(i128),
+    Unsigned128(u128),
+    Float(f64),
+    String(Cow<'a, str>),
+}
+
 /// Deliver a float to a typeless reader, applying the configured non-finite policy.
 fn typeless_float<'a>(
     cfg: &Cfg,
     value: f64,
     raw: &str,
     location: Location,
-) -> Result<Inferred<'a>, Error> {
+) -> Result<AnyInferred<'a>, Error> {
     if value.is_finite() {
-        return Ok(Inferred::Float(value));
+        return Ok(AnyInferred::Float(value));
     }
     match cfg.non_finite_float_policy {
-        NonFiniteFloatPolicy::PassThrough => Ok(Inferred::Float(value)),
+        NonFiniteFloatPolicy::PassThrough => Ok(AnyInferred::Float(value)),
         // Cfg resolves the compatibility default; an unconfigured policy otherwise
         // has the same behavior as Reject.
         NonFiniteFloatPolicy::Default | NonFiniteFloatPolicy::Reject => {
@@ -485,7 +500,7 @@ fn typeless_float<'a>(
             } else {
                 ".inf"
             };
-            Ok(Inferred::String(Cow::Owned(canonical.to_owned())))
+            Ok(AnyInferred::String(Cow::Owned(canonical.to_owned())))
         }
     }
 }
@@ -507,16 +522,53 @@ pub(super) fn infer<'a>(
     style: ScalarStyle,
     location: Location,
 ) -> Result<Inferred<'a>, Error> {
+    match infer_inner(cfg, value, raw, tag, style, location, false)? {
+        AnyInferred::Null => Ok(Inferred::Null),
+        AnyInferred::Bool(value) => Ok(Inferred::Bool(value)),
+        AnyInferred::Signed(value) => Ok(Inferred::Signed(value)),
+        AnyInferred::Unsigned(value) => Ok(Inferred::Unsigned(value)),
+        AnyInferred::Float(value) => Ok(Inferred::Float(value)),
+        AnyInferred::String(value) => Ok(Inferred::String(value)),
+        AnyInferred::Signed128(_) | AnyInferred::Unsigned128(_) => {
+            unreachable!("128-bit inference is disabled for Rules::infer")
+        }
+    }
+}
+
+/// What `deserialize_any` visits for a scalar, preserving 128-bit integer precision before falling
+/// back to `f64`.
+pub(super) fn infer_any<'a>(
+    cfg: &Cfg,
+    value: Cow<'a, str>,
+    raw: &str,
+    tag: SfTag,
+    style: ScalarStyle,
+    location: Location,
+) -> Result<AnyInferred<'a>, Error> {
+    infer_inner(cfg, value, raw, tag, style, location, true)
+}
+
+fn infer_inner<'a>(
+    cfg: &Cfg,
+    value: Cow<'a, str>,
+    raw: &str,
+    tag: SfTag,
+    style: ScalarStyle,
+    location: Location,
+    allow_128: bool,
+) -> Result<AnyInferred<'a>, Error> {
     if precheck(cfg, &value, tag, style, location)? == Plan::Null {
-        return Ok(Inferred::Null);
+        return Ok(AnyInferred::Null);
     }
     match tag {
-        SfTag::Null => return Ok(Inferred::Null),
-        SfTag::Bool => return boolean(cfg, &value, tag, location).map(Inferred::Bool),
+        SfTag::Null => return Ok(AnyInferred::Null),
+        SfTag::Bool => return boolean(cfg, &value, tag, location).map(AnyInferred::Bool),
         SfTag::Int if yaml_trim(&value).starts_with('-') => {
-            return signed(cfg, &value, tag, "i64", location).map(Inferred::Signed);
+            return signed(cfg, &value, tag, "i64", location).map(AnyInferred::Signed);
         }
-        SfTag::Int => return unsigned(cfg, &value, tag, "u64", location).map(Inferred::Unsigned),
+        SfTag::Int => {
+            return unsigned(cfg, &value, tag, "u64", location).map(AnyInferred::Unsigned);
+        }
         SfTag::Float | SfTag::Time | SfTag::Degrees | SfTag::Radians => {
             let parsed =
                 try_parse_float_incl_overflow(&value, location, tag, cfg.angle_conversions).ok_or(
@@ -530,36 +582,59 @@ pub(super) fn infer<'a>(
         _ => {}
     }
     if reads_as_text(tag, style) {
-        return string(cfg, value, tag, location).map(Inferred::String);
+        return string(cfg, value, tag, location).map(AnyInferred::String);
     }
 
     // Try booleans.
     if cfg.strict_booleans {
         if let Some(b) = parse_yaml12_bool(&value) {
-            return Ok(Inferred::Bool(b));
+            return Ok(AnyInferred::Bool(b));
         }
     } else if let Some(b) = parse_yaml11_bool(&value) {
-        return Ok(Inferred::Bool(b));
+        return Ok(AnyInferred::Bool(b));
     }
 
     let t = yaml_trim(&value);
     // Preserve selected spellings before either numeric parser can consume them. Explicit
     // numeric tags have already dispatched above.
-    if (cfg.leading_zero_numbers_as_strings && leading_zero_decimal(t))
+    let unsigned = t.strip_prefix(['+', '-']).unwrap_or(t);
+    let uppercase_radix = matches!(unsigned.as_bytes(), [b'0', b'X' | b'O' | b'B', ..]);
+    if uppercase_radix
+        || is_signed_nan(t)
+        || (cfg.leading_zero_numbers_as_strings && leading_zero_decimal(t))
         || (cfg.underscored_numbers_as_strings && t.contains('_'))
     {
-        return Ok(Inferred::String(value));
+        return Ok(AnyInferred::String(value));
     }
 
-    // Try integers: signed if leading '-', else unsigned, using 64-bit values.
+    // Parse the full integer range before trying a potentially lossy float conversion.
+    // Keep 64-bit visitors for values that fit in that range.
     if t.starts_with('-') {
-        if (!leading_zero_decimal(t) || cfg.legacy_octal_numbers)
-            && let Ok(v) = parse_int_signed::<i64>(t, "i64", location, cfg.legacy_octal_numbers)
-        {
-            return Ok(Inferred::Signed(v));
+        if !leading_zero_decimal(t) || cfg.legacy_octal_numbers {
+            if allow_128 {
+                if let Ok(v) =
+                    parse_int_signed::<i128>(t, "i128", location, cfg.legacy_octal_numbers)
+                {
+                    return Ok(match i64::try_from(v) {
+                        Ok(v) => AnyInferred::Signed(v),
+                        Err(_) => AnyInferred::Signed128(v),
+                    });
+                }
+            } else if let Ok(v) =
+                parse_int_signed::<i64>(t, "i64", location, cfg.legacy_octal_numbers)
+            {
+                return Ok(AnyInferred::Signed(v));
+            }
+        }
+    } else if allow_128 {
+        if let Ok(v) = parse_int_unsigned::<u128>(t, "u128", location, cfg.legacy_octal_numbers) {
+            return Ok(match u64::try_from(v) {
+                Ok(v) => AnyInferred::Unsigned(v),
+                Err(_) => AnyInferred::Unsigned128(v),
+            });
         }
     } else if let Ok(v) = parse_int_unsigned::<u64>(t, "u64", location, cfg.legacy_octal_numbers) {
-        return Ok(Inferred::Unsigned(v));
+        return Ok(AnyInferred::Unsigned(v));
     }
 
     // Try float per YAML 1.2 forms, treating an f64-overflowing literal (e.g. `1e999`) as
@@ -569,5 +644,5 @@ pub(super) fn infer<'a>(
     }
 
     // Fallback: treat as string as-is, preserving zero-copy borrowing.
-    Ok(Inferred::String(value))
+    Ok(AnyInferred::String(value))
 }

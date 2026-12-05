@@ -16,6 +16,7 @@ fn render(error: &Error, snippets: SnippetMode) -> String {
     })
 }
 
+#[cfg(feature = "snippets")]
 #[track_caller]
 fn assert_marker_points_to(rendered: &str, source: &str, value: &str) {
     let mut lines = rendered.lines();
@@ -42,17 +43,24 @@ fn string_and_reader_render_first_line_as_10000_without_changing_stored_location
         );
 
         let rendered = render(&error, SnippetMode::Auto);
-        assert!(rendered.contains(":10000:1"), "{rendered}");
-        assert!(rendered.contains("10000 | eighty"), "{rendered}");
-        assert_marker_points_to(&rendered, "eighty", "eighty");
+        #[cfg(feature = "snippets")]
+        {
+            assert!(rendered.contains(":10000:1"), "{rendered}");
+            assert!(rendered.contains("10000 | eighty"), "{rendered}");
+            assert_marker_points_to(&rendered, "eighty", "eighty");
+        }
+        #[cfg(not(feature = "snippets"))]
+        assert_eq!(rendered, "invalid u8 at line 10000, column 1");
         assert_eq!(render(&error, SnippetMode::Auto), rendered);
         assert_eq!(error.location(), Some(original_location));
         assert_eq!(error.location().unwrap().span(), original_span);
         assert_eq!(error.to_string(), original_render);
+        #[cfg(feature = "snippets")]
         assert!(original_render.contains(":1:1"), "{original_render}");
     }
 }
 
+#[cfg(feature = "snippets")]
 #[test]
 fn reader_snapshot_keeps_the_correct_lines_when_its_window_starts_late() {
     let mut yaml = String::new();
@@ -93,14 +101,22 @@ fn alias_use_definition_and_failing_value_all_receive_the_offset() {
             "invalid u16 at line 10001, column 9 (defined at line 10001, column 3) (used at line 10002, column 7)"
         );
         let rendered = render(&error, SnippetMode::Auto);
-        for location in [":10001:9", "anchor at line 10001 column 3", ":10002:7"] {
-            assert!(
-                rendered.contains(location),
-                "missing {location}: {rendered}"
-            );
+        #[cfg(feature = "snippets")]
+        {
+            for location in [":10001:9", "anchor at line 10001 column 3", ":10002:7"] {
+                assert!(
+                    rendered.contains(location),
+                    "missing {location}: {rendered}"
+                );
+            }
+            assert!(rendered.contains("10000 | base: &b"), "{rendered}");
+            assert!(rendered.contains("10001 |   port: eighty"), "{rendered}");
         }
-        assert!(rendered.contains("10000 | base: &b"), "{rendered}");
-        assert!(rendered.contains("10001 |   port: eighty"), "{rendered}");
+        #[cfg(not(feature = "snippets"))]
+        assert_eq!(
+            rendered,
+            "invalid u16 at line 10001, column 9 (defined at line 10001, column 3) (used at line 10002, column 7)"
+        );
     }
 }
 
@@ -196,13 +212,18 @@ fn only_root_source_locations_and_include_sites_are_shifted() {
             "invalid u16 at line 1, column 1"
         );
         let rendered = render(&error, SnippetMode::Auto);
-        assert!(rendered.contains("port.yaml:1:1"), "{rendered}");
-        assert!(rendered.contains("1 | eighty"), "{rendered}");
-        assert!(
-            rendered.contains("10000 | port: !include port.yaml"),
-            "{rendered}"
-        );
-        assert!(!rendered.contains("port.yaml:10000:"), "{rendered}");
+        #[cfg(feature = "snippets")]
+        {
+            assert!(rendered.contains("port.yaml:1:1"), "{rendered}");
+            assert!(rendered.contains("1 | eighty"), "{rendered}");
+            assert!(
+                rendered.contains("10000 | port: !include port.yaml"),
+                "{rendered}"
+            );
+            assert!(!rendered.contains("port.yaml:10000:"), "{rendered}");
+        }
+        #[cfg(not(feature = "snippets"))]
+        assert_eq!(rendered, "invalid u16 at line 1, column 1");
     }
 
     // Enabling includes also assigns a source id to the root document.
@@ -236,12 +257,15 @@ mod validation {
             );
         }
 
-        let snippet = render(error, SnippetMode::Auto);
-        for location in [":10000:4", ":10001:4"] {
-            assert!(snippet.contains(location), "{snippet}");
+        #[cfg(feature = "snippets")]
+        {
+            let snippet = render(error, SnippetMode::Auto);
+            for location in [":10000:4", ":10001:4"] {
+                assert!(snippet.contains(location), "{snippet}");
+            }
+            assert!(snippet.contains("10000 | a: \"\""), "{snippet}");
+            assert!(snippet.contains("10001 | b: \"\""), "{snippet}");
         }
-        assert!(snippet.contains("10000 | a: \"\""), "{snippet}");
-        assert!(snippet.contains("10001 | b: \"\""), "{snippet}");
 
         let formatter = DefaultMessageFormatter.with_localizer(&Bracketed);
         let localized = error.render_with_options(serde_saphyr::render_options! {
@@ -271,9 +295,12 @@ mod validation {
                 "{rendered}"
             );
         }
-        let rendered = render(error, SnippetMode::Auto);
-        for line in [10001, 10002, 10004, 10005] {
-            assert!(rendered.contains(&format!(":{line}:4")), "{rendered}");
+        #[cfg(feature = "snippets")]
+        {
+            let rendered = render(error, SnippetMode::Auto);
+            for line in [10001, 10002, 10004, 10005] {
+                assert!(rendered.contains(&format!(":{line}:4")), "{rendered}");
+            }
         }
     }
 

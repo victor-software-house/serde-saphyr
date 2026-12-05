@@ -409,6 +409,7 @@ fn mapping_alias_respects_location_suppression_throughout_nested_errors() {
     assert_eq!(error.render_with_formatter(&formatter), "invalid u16");
 }
 
+#[cfg(feature = "snippets")]
 #[test]
 fn mapping_alias_snippet_has_no_embedded_plain_text_locations() {
     let outer = mapping_alias_error();
@@ -453,20 +454,28 @@ fn mapping_alias_snippet_retains_a_failing_field_far_from_the_anchor() {
         );
 
         let rendered = error.to_string();
-        assert!(rendered.contains("port: eighty"), "{rendered}");
-        assert!(rendered.contains(":32:9"), "{rendered}");
-        assert!(rendered.contains("the error occurred here"), "{rendered}");
-        assert!(rendered.contains("the value is used here"), "{rendered}");
-        assert!(rendered.contains("defined here"), "{rendered}");
-        let mut lines = rendered.lines();
-        let value_line = lines
-            .find(|line| line.contains("port: eighty"))
-            .expect("the failing value is shown");
-        let marker_line = lines.next().expect("the failing value has a marker");
+        #[cfg(feature = "snippets")]
+        {
+            assert!(rendered.contains("port: eighty"), "{rendered}");
+            assert!(rendered.contains(":32:9"), "{rendered}");
+            assert!(rendered.contains("the error occurred here"), "{rendered}");
+            assert!(rendered.contains("the value is used here"), "{rendered}");
+            assert!(rendered.contains("defined here"), "{rendered}");
+            let mut lines = rendered.lines();
+            let value_line = lines
+                .find(|line| line.contains("port: eighty"))
+                .expect("the failing value is shown");
+            let marker_line = lines.next().expect("the failing value has a marker");
+            assert_eq!(
+                marker_line.find('^'),
+                value_line.find("eighty"),
+                "the marker must point to the invalid value, not the beginning of the anchor:\n{rendered}"
+            );
+        }
+        #[cfg(not(feature = "snippets"))]
         assert_eq!(
-            marker_line.find('^'),
-            value_line.find("eighty"),
-            "the marker must point to the invalid value, not the beginning of the anchor:\n{rendered}"
+            rendered,
+            "invalid u16 at line 32, column 9 (defined at line 2, column 3) (used at line 63, column 7)"
         );
     }
 }
@@ -495,28 +504,32 @@ fn mapping_alias_snippet_retains_a_failing_field_far_along_the_anchor_line() {
         "alias windows sharing the same source line must exclude the distant failing value"
     );
 
-    let rendered = error.to_string();
-    assert!(
-        rendered.contains(&format!(
-            "note: line 1 column {failing_column}: the error occurred here"
-        )),
-        "{rendered}"
-    );
-    assert!(rendered.contains("the error occurred here"), "{rendered}");
-    let mut lines = rendered.lines();
-    let value_line = lines
-        .find(|line| line.contains("port: eighty"))
-        .expect("the failing value is shown despite horizontal snippet cropping");
-    let marker_line = lines.next().expect("the failing value has a marker");
-    assert_eq!(
-        marker_line.chars().position(|character| character == '^'),
-        value_line
-            .find("eighty")
-            .map(|offset| value_line[..offset].chars().count()),
-        "the marker must point to the distant invalid value:\n{rendered}"
-    );
+    #[cfg(feature = "snippets")]
+    {
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains(&format!(
+                "note: line 1 column {failing_column}: the error occurred here"
+            )),
+            "{rendered}"
+        );
+        assert!(rendered.contains("the error occurred here"), "{rendered}");
+        let mut lines = rendered.lines();
+        let value_line = lines
+            .find(|line| line.contains("port: eighty"))
+            .expect("the failing value is shown despite horizontal snippet cropping");
+        let marker_line = lines.next().expect("the failing value has a marker");
+        assert_eq!(
+            marker_line.chars().position(|character| character == '^'),
+            value_line
+                .find("eighty")
+                .map(|offset| value_line[..offset].chars().count()),
+            "the marker must point to the distant invalid value:\n{rendered}"
+        );
+    }
 }
 
+#[cfg(feature = "snippets")]
 #[test]
 fn mapping_alias_snippet_localizes_the_failing_value_label() {
     struct Localized;

@@ -13,10 +13,10 @@ upstream:
 base:
   target:
     kind: tag
-    selector: refs/tags/2.1.1
-    commit: 07bfc26a3733c29deb735b88cd18f87074bdf267
-  canonical: 07bfc26a3733c29deb735b88cd18f87074bdf267
-  stack: 07bfc26a3733c29deb735b88cd18f87074bdf267
+    selector: refs/tags/2.2.0
+    commit: c0b737af68b8b4bca625bcafb7e228f110e57a48
+  canonical: 3d83fe94ed7205b5dc75146fd3d7527b7ffce9ca
+  stack: c0b737af68b8b4bca625bcafb7e228f110e57a48
 documents:
   ledger: PATCHES.md
   exports: patches/downstream
@@ -77,6 +77,76 @@ patches:
       - src/lib.rs
       - src/de/**
       - tests/**
+  - name: optional-snippets
+    kind: source
+    purpose: >-
+      Gate annotate-snippets behind an optional snippets Cargo feature (on by
+      default, not implied by deserialize) so minimal consumers avoid linking
+      annotate-snippets, anstyle, and unicode-width while Error::Display, RenderOptions, and miette
+      keep working.
+    upstream_status: not-submitted
+    drop_when: Upstream serde-saphyr gates annotate-snippets behind an optional feature.
+    scope:
+      - Cargo.toml
+      - src/de/error.rs
+      - src/de/snippet.rs
+      - tests/**
+  - name: optional-reader-encoding
+    kind: source
+    purpose: >-
+      Gate encoding_rs_io behind an optional encoding Cargo feature (included in
+      default and include_fs, not implied by deserialize) so UTF-8 string and reader
+      consumers avoid pulling encoding_rs tables while UTF-8 BOM stripping and clear
+      non-UTF-8 BOM errors still work.
+    upstream_status: not-submitted
+    drop_when: Upstream serde-saphyr gates encoding_rs_io behind an optional feature.
+    scope:
+      - Cargo.toml
+      - src/de/buffered_input.rs
+      - tests/**
+  - name: drop-num-traits
+    kind: source
+    purpose: >-
+      Replace internal num_traits::Float and FloatCore bounds with a tiny private
+      YamlFloat trait for f32 and f64, eliminating num-traits and its autocfg build script
+      with zero public API changes.
+    upstream_status: not-submitted
+    drop_when: Upstream serde-saphyr removes the num-traits dependency.
+    scope:
+      - Cargo.toml
+      - src/parse_scalars.rs
+      - src/ser/zmij_format.rs
+  - name: newtype-max-depth
+    kind: source
+    purpose: "Backport upstream #282 and #283 (commits 1314049 and fd80860): charge newtype structs against max_depth and record deserializer depth breaches in BudgetReport."
+    upstream_status: accepted
+    drop_when: Rebase onto upstream serde-saphyr 3.0.0.
+    scope:
+      - src/de/budget.rs
+      - src/de/deserializer.rs
+      - src/de/error.rs
+      - src/de/live_events.rs
+      - src/de/with_deserializer.rs
+      - tests/newtype_depth.rs
+  - name: deserialize-any-128bit-integers
+    kind: source
+    purpose: "Backport upstream #286 (commit 6bca1de): prevent deserialize_any from silently rounding plain integers that fit in i128 or u128 through f64, visiting visit_i128/visit_u128 instead."
+    upstream_status: accepted
+    drop_when: Rebase onto upstream serde-saphyr 3.0.0.
+    scope:
+      - src/de/deserializer.rs
+      - src/de/scalars.rs
+      - tests/large_integer_inference.rs
+  - name: missing-field-mapping-start
+    kind: source
+    purpose: "Backport upstream #296 and #299 (commits 331974b and 9e2a54f): report missing struct fields at the start of their mapping and scope Serde error locations to the YAML document."
+    upstream_status: accepted
+    drop_when: Rebase onto upstream serde-saphyr 3.0.0.
+    scope:
+      - src/de/deserializer.rs
+      - src/de/error.rs
+      - src/de/with_deserializer.rs
+      - tests/issue_292_missing_field_location.rs
   - name: fork-tooling
     kind: tooling
     purpose: >-
@@ -105,5 +175,6 @@ patches:
 disabled_patches: []
 history: []
 contracts:
-  allow_base: []
+  allow_base:
+    - tests/uppercase_radix_inference.rs
   required_text: []

@@ -1,4 +1,4 @@
-#![cfg(all(feature = "serialize", feature = "deserialize"))]
+#![cfg(all(feature = "serialize", feature = "deserialize", feature = "snippets"))]
 use serde::Deserialize;
 use serde_saphyr::{from_str, from_str_with_options};
 

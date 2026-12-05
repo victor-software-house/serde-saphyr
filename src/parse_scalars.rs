@@ -291,26 +291,152 @@ fn normalize_prefixed_digits(legacy_octal: bool, digits: &str) -> &str {
     }
 }
 
-/// Parse the YAML 1.2 Core spellings of infinity and NaN, with an optional sign.
+/// Minimal float operations needed for YAML scalar parsing and formatting.
+pub(crate) trait YamlFloat: Copy {
+    #[cfg(feature = "deserialize")]
+    const NAN: Self;
+    #[cfg(feature = "deserialize")]
+    const INFINITY: Self;
+    #[cfg(feature = "deserialize")]
+    const NEG_INFINITY: Self;
+    #[cfg(feature = "deserialize")]
+    const ONE: Self;
+    #[cfg(feature = "deserialize")]
+    const NEG_ONE: Self;
+
+    #[cfg(feature = "deserialize")]
+    fn is_finite(self) -> bool;
+    #[cfg(feature = "deserialize")]
+    fn copysign(self, sign: Self) -> Self;
+
+    #[cfg(feature = "serialize")]
+    fn is_nan(self) -> bool;
+    #[cfg(feature = "serialize")]
+    fn is_infinite(self) -> bool;
+    #[cfg(feature = "serialize")]
+    fn is_sign_positive(self) -> bool;
+}
+
+impl YamlFloat for f32 {
+    #[cfg(feature = "deserialize")]
+    const NAN: Self = Self::NAN;
+    #[cfg(feature = "deserialize")]
+    const INFINITY: Self = Self::INFINITY;
+    #[cfg(feature = "deserialize")]
+    const NEG_INFINITY: Self = Self::NEG_INFINITY;
+    #[cfg(feature = "deserialize")]
+    const ONE: Self = 1.0;
+    #[cfg(feature = "deserialize")]
+    const NEG_ONE: Self = -1.0;
+
+    #[cfg(feature = "deserialize")]
+    #[inline]
+    fn is_finite(self) -> bool {
+        Self::is_finite(self)
+    }
+
+    #[cfg(feature = "deserialize")]
+    #[inline]
+    fn copysign(self, sign: Self) -> Self {
+        Self::copysign(self, sign)
+    }
+
+    #[cfg(feature = "serialize")]
+    #[inline]
+    fn is_nan(self) -> bool {
+        Self::is_nan(self)
+    }
+
+    #[cfg(feature = "serialize")]
+    #[inline]
+    fn is_infinite(self) -> bool {
+        Self::is_infinite(self)
+    }
+
+    #[cfg(feature = "serialize")]
+    #[inline]
+    fn is_sign_positive(self) -> bool {
+        Self::is_sign_positive(self)
+    }
+}
+
+impl YamlFloat for f64 {
+    #[cfg(feature = "deserialize")]
+    const NAN: Self = Self::NAN;
+    #[cfg(feature = "deserialize")]
+    const INFINITY: Self = Self::INFINITY;
+    #[cfg(feature = "deserialize")]
+    const NEG_INFINITY: Self = Self::NEG_INFINITY;
+    #[cfg(feature = "deserialize")]
+    const ONE: Self = 1.0;
+    #[cfg(feature = "deserialize")]
+    const NEG_ONE: Self = -1.0;
+
+    #[cfg(feature = "deserialize")]
+    #[inline]
+    fn is_finite(self) -> bool {
+        Self::is_finite(self)
+    }
+
+    #[cfg(feature = "deserialize")]
+    #[inline]
+    fn copysign(self, sign: Self) -> Self {
+        Self::copysign(self, sign)
+    }
+
+    #[cfg(feature = "serialize")]
+    #[inline]
+    fn is_nan(self) -> bool {
+        Self::is_nan(self)
+    }
+
+    #[cfg(feature = "serialize")]
+    #[inline]
+    fn is_infinite(self) -> bool {
+        Self::is_infinite(self)
+    }
+
+    #[cfg(feature = "serialize")]
+    #[inline]
+    fn is_sign_positive(self) -> bool {
+        Self::is_sign_positive(self)
+    }
+}
+
+/// Parse supported non-finite float spellings, including legacy signed NaN.
 #[cfg(feature = "deserialize")]
-fn parse_yaml12_non_finite_float<T: num_traits::Float>(t: &str) -> Option<T> {
+fn parse_yaml12_non_finite_float<T: YamlFloat>(t: &str) -> Option<T> {
     let (negative, unsigned) = match t.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, t.strip_prefix('+').unwrap_or(t)),
     };
     match unsigned {
-        ".nan" | ".NaN" | ".NAN" => Some(T::nan()),
-        ".inf" | ".Inf" | ".INF" if negative => Some(T::neg_infinity()),
-        ".inf" | ".Inf" | ".INF" => Some(T::infinity()),
+        ".nan" | ".NaN" | ".NAN" => Some(T::NAN),
+        ".inf" | ".Inf" | ".INF" if negative => Some(T::NEG_INFINITY),
+        ".inf" | ".Inf" | ".INF" => Some(T::INFINITY),
         _ => None,
     }
+}
+
+/// Preserve the sign of a signed NaN spelling only for an explicit float tag.
+/// `t` must already be trimmed; other spellings and tags use the existing parser.
+#[cfg(feature = "deserialize")]
+fn parse_tagged_signed_nan<T: YamlFloat>(t: &str, tag: SfTag) -> Option<T> {
+    if tag != SfTag::Float || !is_signed_nan(t) {
+        return None;
+    }
+    let sign = if t.starts_with('-') {
+        T::NEG_ONE
+    } else {
+        T::ONE
+    };
+    Some(T::NAN.copysign(sign))
 }
 
 #[cfg(feature = "deserialize")]
 fn parse_yaml12_finite_float_fallback<T>(t: &str, location: Location) -> Result<T, Error>
 where
-    T: FromStr,
-    T: num_traits::Float,
+    T: FromStr + YamlFloat,
 {
     let value = t.parse::<T>().map_err(|_| Error::InvalidScalar {
         ty: "floating point",
@@ -335,13 +461,15 @@ pub(crate) fn parse_yaml12_float<T>(
     angle_conversions: bool,
 ) -> Result<T, Error>
 where
-    T: FromStr + crate::robotics::FromF64,
-    T: num_traits::Float,
+    T: FromStr + crate::robotics::FromF64 + YamlFloat,
 {
+    let t = yaml_trim(s);
+    if let Some(value) = parse_tagged_signed_nan(t, tag) {
+        return Ok(value);
+    }
     if angle_conversions {
         return crate::robotics::parse_yaml12_float_angle_converting(s, location, tag);
     }
-    let t = yaml_trim(s);
     match parse_yaml12_non_finite_float(t) {
         Some(value) => Ok(value),
         None => parse_yaml12_finite_float_fallback(t, location),
@@ -352,14 +480,16 @@ where
 pub(crate) fn parse_yaml12_float<T>(
     s: &str,
     location: Location,
-    _tag: SfTag,
+    tag: SfTag,
     _angle_conversions: bool,
 ) -> Result<T, Error>
 where
-    T: FromStr,
-    T: num_traits::Float,
+    T: FromStr + YamlFloat,
 {
     let t = yaml_trim(s);
+    if let Some(value) = parse_tagged_signed_nan(t, tag) {
+        return Ok(value);
+    }
     match parse_yaml12_non_finite_float(t) {
         Some(value) => Ok(value),
         None => parse_yaml12_finite_float_fallback(t, location),
@@ -403,11 +533,26 @@ pub(crate) fn try_parse_float_incl_overflow(
     }
 }
 
+/// Return whether trimmed scalar text is a signed NaN spelling that YAML Core treats as a string.
 #[cfg(feature = "deserialize")]
-/// If we are not using Rust struct as schema, check if we should not be quoting the value.
+#[inline]
+pub(crate) fn is_signed_nan(t: &str) -> bool {
+    t.strip_prefix(['+', '-'])
+        .is_some_and(|unsigned| matches!(unsigned, ".nan" | ".NaN" | ".NAN"))
+}
+
+/// Check whether a string target requires quoting in `no_schema` mode.
+///
+/// - `s`: scalar text before trimming.
+/// - `style`: scalar style; only plain scalars require this check.
+/// - `strict_booleans`: whether to recognize only YAML 1.2 boolean spellings.
+///
+/// Returns `true` for ambiguous boolean, numeric, or null-like plain scalars.
+#[cfg(feature = "deserialize")]
 pub(crate) fn maybe_not_string(s: &str, style: &ScalarStyle, strict_booleans: bool) -> bool {
     let location = Location::UNKNOWN;
     style == &ScalarStyle::Plain
+        && !is_signed_nan(yaml_trim(s))
         && (parse_yaml12_float::<f64>(s, location, SfTag::None, false).is_ok()
             || parse_int_signed::<i128>(s, "i128", location, false).is_ok()
             || maybe_bool(s, strict_booleans)

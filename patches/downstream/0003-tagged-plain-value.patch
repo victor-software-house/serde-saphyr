@@ -11,7 +11,7 @@ Drop-When: Upstream serde-saphyr gives the inner value of Tagged<T> the node wit
  2 files changed, 90 insertions(+), 1 deletion(-)
 
 diff --git a/src/de/deserializer.rs b/src/de/deserializer.rs
-index 0b357ebcf243939fae5b8cf0d198631862743a0b..bfebd8518dd06c962f7e68d0aba61f7a1d9bdf8e 100644
+index b68d3bc25fb44c825c06aee7504f718e2fb64733..d5607f1079d337f349c31c8b0023cb0d798e403f 100644
 --- a/src/de/deserializer.rs
 +++ b/src/de/deserializer.rs
 @@ -258,6 +258,9 @@ pub struct YamlDeserializer<'de, 'e> {
@@ -24,7 +24,7 @@ index 0b357ebcf243939fae5b8cf0d198631862743a0b..bfebd8518dd06c962f7e68d0aba61f7a
      /// Comments that the parent mapping associated with this value.
      pub(super) pending_comments: Vec<Cow<'de, str>>,
      /// Same-line comments after the parent container separator (`key:` or `-`).
-@@ -487,6 +490,7 @@ impl<'de, 'e> YamlDeserializer<'de, 'e> {
+@@ -504,6 +507,7 @@ impl<'de, 'e> YamlDeserializer<'de, 'e> {
              in_key: false,
              struct_mode: false,
              key_empty_map_node: false,
@@ -32,7 +32,7 @@ index 0b357ebcf243939fae5b8cf0d198631862743a0b..bfebd8518dd06c962f7e68d0aba61f7a
              pending_comments: Vec::new(),
              pending_value_separator_comments: Vec::new(),
              pending_value_comments: Vec::new(),
-@@ -557,6 +561,7 @@ impl<'de, 'e> YamlDeserializer<'de, 'e> {
+@@ -574,6 +578,7 @@ impl<'de, 'e> YamlDeserializer<'de, 'e> {
              in_key: false,
              struct_mode: false,
              key_empty_map_node: false,
@@ -40,7 +40,7 @@ index 0b357ebcf243939fae5b8cf0d198631862743a0b..bfebd8518dd06c962f7e68d0aba61f7a
              pending_comments: Vec::new(),
              pending_value_separator_comments: Vec::new(),
              pending_value_comments: Vec::new(),
-@@ -927,7 +932,9 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
+@@ -944,7 +949,9 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
          // Only Serde's generic Content buffer needs tagged nodes represented as
          // synthetic maps. General untyped visitors discard YAML tags, while other
          // private Serde visitors may attach their own meaning to the original map.
@@ -51,7 +51,7 @@ index 0b357ebcf243939fae5b8cf0d198631862743a0b..bfebd8518dd06c962f7e68d0aba61f7a
              && let Some(events) = capture_simple_tagged_node_as_map_events(self.ev)?
          {
              let mut replay = ReplayEvents::new(
-@@ -2104,6 +2111,7 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
+@@ -2130,6 +2137,7 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
                      in_key: true,
                      struct_mode: false,
                      key_empty_map_node: kemn,

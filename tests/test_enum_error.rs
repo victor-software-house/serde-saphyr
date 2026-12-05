@@ -30,8 +30,14 @@ level: warnn
     let validation_result = serde_saphyr::from_str::<Cfg>(yaml);
     let error = validation_result.expect_err("expected enum error");
     let error_text = error.to_string();
+    #[cfg(feature = "snippets")]
     assert!(
         error_text.contains("^ unknown variant `warnn`"),
         "expected error snippet to include invalid value: {error_text}"
+    );
+    #[cfg(not(feature = "snippets"))]
+    assert!(
+        error_text.contains("unknown variant `warnn`") && error_text.contains("line 2, column 8"),
+        "expected plain error fallback: {error_text}"
     );
 }

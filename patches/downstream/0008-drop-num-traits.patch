@@ -1,0 +1,252 @@
+drop-num-traits
+
+From: Victor Araújo <victor@victor-software-house.com>
+
+Downstream-Reason: Replace internal num_traits::Float and FloatCore bounds with a tiny private YamlFloat trait for f32 and f64, eliminating num-traits and its autocfg build script with zero public API changes.
+Upstream-Status: not-submitted
+Drop-When: Upstream serde-saphyr removes the num-traits dependency.
+---
+ Cargo.toml             |    5 +-
+ src/parse_scalars.rs   |  137 +++++++++++++++++++++++++++++++++++++++++++-----
+ src/ser/zmij_format.rs |    6 +-
+ 3 files changed, 128 insertions(+), 20 deletions(-)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index bd7ecc38f6e5a3a9a7d9608baf8fe9544b228a05..8404a263fc0730837132c004180437376502c0de 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -21,7 +21,6 @@ granit-parser = { version = "2.2.0", optional = true, default-features = false,
+ serde_core = "1"
+ serde = { version = "1", default-features = false, features = ["derive"], optional = true }
+ smallvec = {  version = ">= 1.6.1, < 2", optional = true }
+-num-traits = { version = ">=0.2, <0.3", optional = true }
+ base64 = { version = ">=0.21, <0.24", optional = true }
+ zmij = { version = "1.0", optional = true }
+ nohash-hasher = { version = "0.2", optional = true }
+@@ -47,10 +46,10 @@ snippets = ["dep:annotate-snippets"]
+ encoding = ["dep:encoding_rs_io"]
+ 
+ # Enables YAML serialization APIs.
+-serialize = ["dep:base64", "dep:num-traits", "dep:zmij", "dep:nohash-hasher"]
++serialize = ["dep:base64", "dep:zmij", "dep:nohash-hasher"]
+ 
+ # Enables YAML deserialization APIs.
+-deserialize = ["dep:num-traits", "dep:granit-parser", "dep:smallvec"]
++deserialize = ["dep:granit-parser", "dep:smallvec"]
+ 
+ # Enables Serde Serialize/Deserialize impls for serde-saphyr's own configuration,
+ # budget, and report types. Disabled by default to avoid compiling serde_derive.
+diff --git a/src/parse_scalars.rs b/src/parse_scalars.rs
+index fb6151421850e160b017bc32abcb90e532899703..3791721d9083c8beab2ec59c0b2f1baecff2dbff 100644
+--- a/src/parse_scalars.rs
++++ b/src/parse_scalars.rs
+@@ -291,17 +291,129 @@ fn normalize_prefixed_digits(legacy_octal: bool, digits: &str) -> &str {
+     }
+ }
+ 
++/// Minimal float operations needed for YAML scalar parsing and formatting.
++pub(crate) trait YamlFloat: Copy {
++    #[cfg(feature = "deserialize")]
++    const NAN: Self;
++    #[cfg(feature = "deserialize")]
++    const INFINITY: Self;
++    #[cfg(feature = "deserialize")]
++    const NEG_INFINITY: Self;
++    #[cfg(feature = "deserialize")]
++    const ONE: Self;
++    #[cfg(feature = "deserialize")]
++    const NEG_ONE: Self;
++
++    #[cfg(feature = "deserialize")]
++    fn is_finite(self) -> bool;
++    #[cfg(feature = "deserialize")]
++    fn copysign(self, sign: Self) -> Self;
++
++    #[cfg(feature = "serialize")]
++    fn is_nan(self) -> bool;
++    #[cfg(feature = "serialize")]
++    fn is_infinite(self) -> bool;
++    #[cfg(feature = "serialize")]
++    fn is_sign_positive(self) -> bool;
++}
++
++impl YamlFloat for f32 {
++    #[cfg(feature = "deserialize")]
++    const NAN: Self = Self::NAN;
++    #[cfg(feature = "deserialize")]
++    const INFINITY: Self = Self::INFINITY;
++    #[cfg(feature = "deserialize")]
++    const NEG_INFINITY: Self = Self::NEG_INFINITY;
++    #[cfg(feature = "deserialize")]
++    const ONE: Self = 1.0;
++    #[cfg(feature = "deserialize")]
++    const NEG_ONE: Self = -1.0;
++
++    #[cfg(feature = "deserialize")]
++    #[inline]
++    fn is_finite(self) -> bool {
++        Self::is_finite(self)
++    }
++
++    #[cfg(feature = "deserialize")]
++    #[inline]
++    fn copysign(self, sign: Self) -> Self {
++        Self::copysign(self, sign)
++    }
++
++    #[cfg(feature = "serialize")]
++    #[inline]
++    fn is_nan(self) -> bool {
++        Self::is_nan(self)
++    }
++
++    #[cfg(feature = "serialize")]
++    #[inline]
++    fn is_infinite(self) -> bool {
++        Self::is_infinite(self)
++    }
++
++    #[cfg(feature = "serialize")]
++    #[inline]
++    fn is_sign_positive(self) -> bool {
++        Self::is_sign_positive(self)
++    }
++}
++
++impl YamlFloat for f64 {
++    #[cfg(feature = "deserialize")]
++    const NAN: Self = Self::NAN;
++    #[cfg(feature = "deserialize")]
++    const INFINITY: Self = Self::INFINITY;
++    #[cfg(feature = "deserialize")]
++    const NEG_INFINITY: Self = Self::NEG_INFINITY;
++    #[cfg(feature = "deserialize")]
++    const ONE: Self = 1.0;
++    #[cfg(feature = "deserialize")]
++    const NEG_ONE: Self = -1.0;
++
++    #[cfg(feature = "deserialize")]
++    #[inline]
++    fn is_finite(self) -> bool {
++        Self::is_finite(self)
++    }
++
++    #[cfg(feature = "deserialize")]
++    #[inline]
++    fn copysign(self, sign: Self) -> Self {
++        Self::copysign(self, sign)
++    }
++
++    #[cfg(feature = "serialize")]
++    #[inline]
++    fn is_nan(self) -> bool {
++        Self::is_nan(self)
++    }
++
++    #[cfg(feature = "serialize")]
++    #[inline]
++    fn is_infinite(self) -> bool {
++        Self::is_infinite(self)
++    }
++
++    #[cfg(feature = "serialize")]
++    #[inline]
++    fn is_sign_positive(self) -> bool {
++        Self::is_sign_positive(self)
++    }
++}
++
+ /// Parse supported non-finite float spellings, including legacy signed NaN.
+ #[cfg(feature = "deserialize")]
+-fn parse_yaml12_non_finite_float<T: num_traits::Float>(t: &str) -> Option<T> {
++fn parse_yaml12_non_finite_float<T: YamlFloat>(t: &str) -> Option<T> {
+     let (negative, unsigned) = match t.strip_prefix('-') {
+         Some(rest) => (true, rest),
+         None => (false, t.strip_prefix('+').unwrap_or(t)),
+     };
+     match unsigned {
+-        ".nan" | ".NaN" | ".NAN" => Some(T::nan()),
+-        ".inf" | ".Inf" | ".INF" if negative => Some(T::neg_infinity()),
+-        ".inf" | ".Inf" | ".INF" => Some(T::infinity()),
++        ".nan" | ".NaN" | ".NAN" => Some(T::NAN),
++        ".inf" | ".Inf" | ".INF" if negative => Some(T::NEG_INFINITY),
++        ".inf" | ".Inf" | ".INF" => Some(T::INFINITY),
+         _ => None,
+     }
+ }
+@@ -309,23 +421,22 @@ fn parse_yaml12_non_finite_float<T: num_traits::Float>(t: &str) -> Option<T> {
+ /// Preserve the sign of a signed NaN spelling only for an explicit float tag.
+ /// `t` must already be trimmed; other spellings and tags use the existing parser.
+ #[cfg(feature = "deserialize")]
+-fn parse_tagged_signed_nan<T: num_traits::Float>(t: &str, tag: SfTag) -> Option<T> {
++fn parse_tagged_signed_nan<T: YamlFloat>(t: &str, tag: SfTag) -> Option<T> {
+     if tag != SfTag::Float || !is_signed_nan(t) {
+         return None;
+     }
+     let sign = if t.starts_with('-') {
+-        -T::one()
++        T::NEG_ONE
+     } else {
+-        T::one()
++        T::ONE
+     };
+-    Some(T::nan().copysign(sign))
++    Some(T::NAN.copysign(sign))
+ }
+ 
+ #[cfg(feature = "deserialize")]
+ fn parse_yaml12_finite_float_fallback<T>(t: &str, location: Location) -> Result<T, Error>
+ where
+-    T: FromStr,
+-    T: num_traits::Float,
++    T: FromStr + YamlFloat,
+ {
+     let value = t.parse::<T>().map_err(|_| Error::InvalidScalar {
+         ty: "floating point",
+@@ -350,8 +461,7 @@ pub(crate) fn parse_yaml12_float<T>(
+     angle_conversions: bool,
+ ) -> Result<T, Error>
+ where
+-    T: FromStr + crate::robotics::FromF64,
+-    T: num_traits::Float,
++    T: FromStr + crate::robotics::FromF64 + YamlFloat,
+ {
+     let t = yaml_trim(s);
+     if let Some(value) = parse_tagged_signed_nan(t, tag) {
+@@ -374,8 +484,7 @@ pub(crate) fn parse_yaml12_float<T>(
+     _angle_conversions: bool,
+ ) -> Result<T, Error>
+ where
+-    T: FromStr,
+-    T: num_traits::Float,
++    T: FromStr + YamlFloat,
+ {
+     let t = yaml_trim(s);
+     if let Some(value) = parse_tagged_signed_nan(t, tag) {
+diff --git a/src/ser/zmij_format.rs b/src/ser/zmij_format.rs
+index 01c55c97ac8b3c791cdeacc48a534f9a556ae548..39de77eee8072448af1b20036f40cd5905751a6c 100644
+--- a/src/ser/zmij_format.rs
++++ b/src/ser/zmij_format.rs
+@@ -1,11 +1,11 @@
++use crate::parse_scalars::YamlFloat;
+ use crate::ser;
+-use num_traits::float::FloatCore;
+ /// Format as float string, make changes to be sure valid YAML float (zmij may render 4e-6 and not 4.0e-6)
+ use std::fmt::Write;
+ use zmij::Float;
+ 
+ /// Format as float string, make changes to be sure valid YAML float
+-pub(crate) fn push_float_string<F: Float + FloatCore>(target: &mut String, f: F) {
++pub(crate) fn push_float_string<F: Float + YamlFloat>(target: &mut String, f: F) {
+     if f.is_nan() {
+         target.push_str(".nan");
+     } else if f.is_infinite() {
+@@ -52,7 +52,7 @@ pub(crate) fn push_float_string<F: Float + FloatCore>(target: &mut String, f: F)
+ }
+ 
+ /// Format as float string, make changes to be sure valid YAML float
+-pub(crate) fn write_float_string<F: Float + FloatCore, W: Write>(
++pub(crate) fn write_float_string<F: Float + YamlFloat, W: Write>(
+     target: &mut W,
+     f: F,
+ ) -> ser::Result<()> {

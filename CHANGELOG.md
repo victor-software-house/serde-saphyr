@@ -1,5 +1,39 @@
 # Changelog
 
+## 2.2.0
+
+### Added
+
+- Added opt-in `Options::null_as_string` (default: `false`) to preserve plain
+  `null`, `Null`, `NULL`, `~`, and empty scalars as text for string targets in both
+  mapping keys and values, including `String`, `&str`, and `Cow<str>`
+  ([#267](https://github.com/bourumir-wyngs/serde-saphyr/issues/267)). Explicit `!!null`
+  tags remain rejected for strings; `Option<T>`, untyped null inference, mapping-key
+  comparison, and `no_schema` quoting requirements keep their existing behavior.
+- Added `Options::bom_inside_document_as_content` (default `false`) to preserve a
+  BOM at the start of a token inside a document as plain scalar content, including
+  in included YAML. A BOM in a document prefix is still skipped. 
+
+### Fixed
+- Preserve uppercase radix prefixes (`0X`, `0O`, `0B`, including signed forms) as
+  strings during implicit type inference, including untagged enums and flattened
+  fields (#266). Direct typed integer parsing, explicit `!!int` tags, and mapping-key
+  comparison retain their existing behavior.
+- Infer plain signed not-a-number spellings (`+.nan`, `-.NaN`, `-.NAN`) as strings
+  during implicit type inference, since the YAML 1.2 Core schema allows a sign on
+  `.inf` only (#271; [#272](https://github.com/bourumir-wyngs/serde-saphyr/pull/272),
+  [#273](https://github.com/bourumir-wyngs/serde-saphyr/pull/273)). This applies under
+  every `NonFiniteFloatPolicy`, including untagged enums and flattened fields.
+  Also accept these spellings without quotes when `no_schema: true` for string
+  values and mapping keys, including `String`, `&str`, and `Cow<str>`. Direct
+  untagged float targets continue to accept them as NaN. Explicit `!!float` scalars
+  now preserve the supplied NaN sign when deserialized as floats.
+
+### Changed
+
+- Updated to granit-parser 2.2.0. Under-indented quoted scalar continuations in block
+  context and tabs before quoted continuations are now accepted by default;
+  `strict_indentation: true` continues to reject them.
 ## 2.1.1
 
 ### Fixed

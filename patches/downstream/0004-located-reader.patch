@@ -11,8 +11,8 @@ Drop-When: Upstream serde-saphyr offers a located node reader with the same chec
  src/de/located.rs       |  777 +++++++++++++++++++++++++++++++++++++++++++++++
  src/de/mod.rs           |    2 
  src/lib.rs              |    2 
- tests/located_reader.rs |  595 ++++++++++++++++++++++++++++++++++++
- 6 files changed, 1420 insertions(+), 1 deletion(-)
+ tests/located_reader.rs |  598 ++++++++++++++++++++++++++++++++++++
+ 6 files changed, 1423 insertions(+), 1 deletion(-)
  create mode 100644 src/de/located.rs
  create mode 100644 tests/located_reader.rs
 
@@ -919,10 +919,12 @@ index 3626789224aacd0b8660062da08374bacd5acae1..52f8ec77991daddfd49c527fae84a026
  #[cfg(any(feature = "garde", feature = "validator"))]
 diff --git a/tests/located_reader.rs b/tests/located_reader.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..270bf59dc5f40dc914b1fd7b2d208def12236fc6
+index 0000000000000000000000000000000000000000..b42616fb416f76098edff5f124a1b6cc50e95b98
 --- /dev/null
 +++ b/tests/located_reader.rs
-@@ -0,0 +1,595 @@
+@@ -0,0 +1,598 @@
++#![cfg(feature = "deserialize")]
++
 +//! Tests for [serde_saphyr::located::read].
 +
 +use serde_saphyr::located::{self, MappingNode, Node, ScalarNode, SequenceNode};
@@ -1455,6 +1457,7 @@ index 0000000000000000000000000000000000000000..270bf59dc5f40dc914b1fd7b2d208def
 +}
 +
 +/// The nodes of `node` and of everything beneath it.
++#[cfg(feature = "include")]
 +fn descendants<'a>(node: &'a Node, found: &mut Vec<&'a Node>) {
 +    found.push(node);
 +    match node {

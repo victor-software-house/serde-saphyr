@@ -8,9 +8,10 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
+#[cfg(feature = "snippets")]
+use serde_saphyr::CroppedRegion;
 use serde_saphyr::{
-    CroppedRegion, Error, Localizer, Location, MessageFormatter, SnippetMode, UserMessageFormatter,
-    from_str,
+    Error, Localizer, Location, MessageFormatter, SnippetMode, UserMessageFormatter, from_str,
 };
 
 #[derive(Debug, Deserialize)]
@@ -125,10 +126,13 @@ fn alias_messages_are_sanitized_after_unwrapping_the_original_error() {
     assert!(!plain.contains('\u{7}'), "{plain:?}");
 
     let snippet = error.render_with_formatter(&InjectingFormatter);
+    #[cfg(feature = "snippets")]
     assert!(
         snippet.contains(r"prefix\n\u{1b}[31m: custom\nmessage\u{1b}[31m"),
         "{snippet:?}"
     );
+    #[cfg(not(feature = "snippets"))]
+    assert_eq!(snippet, plain);
     assert!(!snippet.contains('\u{1b}'), "{snippet:?}");
     assert!(!snippet.contains('\u{7}'), "{snippet:?}");
 
@@ -202,17 +206,23 @@ fn custom_formatter_and_localizer_text_is_sanitized_before_layout() {
     );
 
     let snippet = error.render_with_formatter(&InjectingFormatter);
-    assert!(
-        snippet.contains(r"prefix\n\u{1b}[31m: custom\nmessage\u{1b}[31m"),
-        "{snippet:?}"
-    );
-    assert!(
-        snippet.contains('\n'),
-        "renderer-owned snippet layout should retain real newlines: {snippet:?}"
-    );
+    #[cfg(feature = "snippets")]
+    {
+        assert!(
+            snippet.contains(r"prefix\n\u{1b}[31m: custom\nmessage\u{1b}[31m"),
+            "{snippet:?}"
+        );
+        assert!(
+            snippet.contains('\n'),
+            "renderer-owned snippet layout should retain real newlines: {snippet:?}"
+        );
+    }
+    #[cfg(not(feature = "snippets"))]
+    assert_eq!(snippet, plain);
     assert!(!snippet.contains("custom\nmessage\u{1b}"), "{snippet:?}");
 }
 
+#[cfg(feature = "snippets")]
 #[test]
 fn public_snippet_source_names_are_sanitized_at_render_time() {
     let source = "field: bad\n";
@@ -331,6 +341,7 @@ fn test_multiple_control_chars_filtered() {
     assert!(!error_output.contains('\x7F'), "DEL should be filtered");
 }
 
+#[cfg(feature = "snippets")]
 #[test]
 fn test_newline_and_tab_preserved() {
     // \n and \t should be preserved as they're needed for snippet formatting
@@ -345,6 +356,7 @@ fn test_newline_and_tab_preserved() {
     // Tab might or might not appear depending on the error location
 }
 
+#[cfg(feature = "snippets")]
 #[test]
 fn test_valid_utf8_preserved() {
     // Normal UTF-8 characters should pass through unchanged

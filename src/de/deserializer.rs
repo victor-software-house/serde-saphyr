@@ -8,7 +8,9 @@ use super::base64::decode_base64_yaml;
 use super::cfg::Cfg;
 #[cfg(feature = "comments")]
 use super::commented_deser;
-use super::error::{Error, MissingFieldLocationGuard, TransformReason};
+use super::error::{
+    Error, MappingStartGuard, MissingFieldLocationGuard, TransformReason, clear_ended_mapping_start,
+};
 use super::events::{
     Ev, Events, RecordedEvents, ReplayEvents, attach_alias_locations_if_missing, eof_with_loc,
     with_deferred_recursive_aliases,
@@ -29,7 +31,7 @@ use super::properties::{interpolate_compose_style_with_limits, is_sole_unset_ref
 use super::properties_redaction::{
     ScalarRedactionCtx, ScalarRedactionGuard, with_interp_redaction_scope,
 };
-use super::scalars::{self, Inferred, Plan, TextRefusal};
+use super::scalars::{self, AnyInferred, Plan, TextRefusal};
 use super::spanned_deser;
 use super::tagged_deser;
 use super::tags::SfTag;
@@ -281,12 +283,29 @@ struct ScalarView<'de> {
 
 type EffectiveScalar<'de> = (Cow<'de, str>, SfTag, ScalarStyle, Location);
 
-impl ScalarView<'_> {
+impl<'de> ScalarView<'de> {
     fn redaction_ctx(&self) -> Option<ScalarRedactionCtx> {
         self.interpolated.then(|| ScalarRedactionCtx {
             raw: self.raw.as_ref().to_owned(),
             effective: self.effective.as_ref().to_owned(),
         })
+    }
+
+    /// Recover omitted scalar text for string targets without changing the
+    /// recorded events used for null inference and mapping-key comparison.
+    fn into_string_value(self, null_as_string: bool) -> Cow<'de, str> {
+        // granit-parser represents an omitted plain scalar as "~" with an empty
+        // span. Alias replay retains the definition span, including for readers.
+        if null_as_string
+            && !self.interpolated
+            && self.style == ScalarStyle::Plain
+            && self.raw == "~"
+            && self.location.span().is_empty()
+        {
+            Cow::Borrowed("")
+        } else {
+            self.effective
+        }
     }
 }
 
@@ -887,7 +906,7 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
                 return visitor.visit_unit();
             }
             let view = self.take_scalar_view()?;
-            let inferred = scalars::infer(
+            let inferred = scalars::infer_any(
                 &self.cfg,
                 view.effective,
                 &view.raw,
@@ -896,13 +915,15 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
                 view.location,
             )?;
             return match inferred {
-                Inferred::Null => visitor.visit_unit(),
-                Inferred::Bool(value) => visitor.visit_bool(value),
-                Inferred::Signed(value) => visitor.visit_i64(value),
-                Inferred::Unsigned(value) => visitor.visit_u64(value),
-                Inferred::Float(value) => visitor.visit_f64(value),
-                Inferred::String(Cow::Borrowed(value)) => visitor.visit_borrowed_str(value),
-                Inferred::String(Cow::Owned(value)) => visitor.visit_string(value),
+                AnyInferred::Null => visitor.visit_unit(),
+                AnyInferred::Bool(value) => visitor.visit_bool(value),
+                AnyInferred::Signed(value) => visitor.visit_i64(value),
+                AnyInferred::Unsigned(value) => visitor.visit_u64(value),
+                AnyInferred::Signed128(value) => visitor.visit_i128(value),
+                AnyInferred::Unsigned128(value) => visitor.visit_u128(value),
+                AnyInferred::Float(value) => visitor.visit_f64(value),
+                AnyInferred::String(Cow::Borrowed(value)) => visitor.visit_borrowed_str(value),
+                AnyInferred::String(Cow::Owned(value)) => visitor.visit_string(value),
             };
         }
 
@@ -1069,8 +1090,8 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
     fn deserialize_str<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value, Self::Error> {
         let view = match self.peek_scalar_view()? {
             Some(view) => {
-                // Check for null - not valid for string deserialization. A deliberately
-                // substituted ${...} that resolved to "" stays a string, not null.
+                // Plain null-like text requires opt-in for string targets; explicit
+                // null tags remain errors. An interpolated "" stays a string.
                 match scalars::text_refusal(
                     &self.cfg,
                     view.tag,
@@ -1126,13 +1147,13 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
         };
 
         let view = self.take_peeked_scalar_view(view)?;
-        if let Cow::Borrowed(b) = view.effective {
+        let value = view.into_string_value(self.cfg.null_as_string);
+        if let Cow::Borrowed(b) = value {
             return visitor.visit_borrowed_str(b);
         }
 
-        let res: Result<V::Value, Self::Error> = with_scalar_redaction(redaction_ctx, || {
-            visitor.visit_string(view.effective.into_owned())
-        });
+        let res: Result<V::Value, Self::Error> =
+            with_scalar_redaction(redaction_ctx, || visitor.visit_string(value.into_owned()));
         match res {
             Ok(v) => Ok(v),
             Err(err) if is_borrowed_str_mismatch(&err) => {
@@ -1145,16 +1166,17 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
     /// Deserialize an owned string (with `!!binary` UTF-8 support).
     ///
     /// Null semantics:
-    /// - Tagged null or plain null-like scalars (empty, `~`, `null`, `Null`, or `NULL`) are not valid `String`.
-    ///   Suggest using `Option<String>` for such YAML values.
+    /// - Plain null-like scalars (empty, `~`, `null`, `Null`, or `NULL`) are only
+    ///   accepted as their text when `null_as_string` is enabled.
+    /// - Explicitly tagged null is not a valid `String`; use `Option<String>`.
     /// - Quoted "null" and quoted empty strings are treated as normal strings and allowed.
     ///
     /// **From/To:** scalar text (or base64-decoded bytes) → `Visitor::visit_string`.
     fn deserialize_string<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value, Self::Error> {
-        // Reject YAML null when deserializing into String. Allow quoted forms.
+        // Apply the same null policy as borrowed string deserialization.
         let view = if let Some(view) = self.peek_scalar_view()? {
-            // If explicitly tagged as null, or plain null-like, this is not a valid String.
-            // A ${...} that the user deliberately substituted to "" is a legitimate string.
+            // Plain null-like text requires opt-in; explicit null tags remain errors.
+            // A ${...} deliberately substituted to "" is a legitimate string.
             match scalars::text_refusal(
                 &self.cfg,
                 view.tag,
@@ -1186,7 +1208,7 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
 
         let redaction_ctx = view.redaction_ctx();
         let view = self.take_peeked_scalar_view(view)?;
-        match view.effective {
+        match view.into_string_value(self.cfg.null_as_string) {
             Cow::Borrowed(b) => {
                 with_scalar_redaction(redaction_ctx, || visitor.visit_borrowed_str(b))
             }
@@ -1434,7 +1456,17 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
                     visitor.visit_newtype_struct(self)
                 })
             }
-            _ => visitor.visit_newtype_struct(self),
+            _ => {
+                // A newtype consumes no event, so `Newtype(Option<Box<Newtype>>)` re-reads
+                // the same node forever. Count it against the depth budget, as serde_yaml
+                // charged `remaining_depth` for every newtype struct.
+                let location = match self.ev.peek()? {
+                    Some(ev) => ev.location(),
+                    None => self.ev.last_location(),
+                };
+                self.cfg = self.cfg.enter_container(location)?;
+                visitor.visit_newtype_struct(self)
+            }
         }
     }
 
@@ -1514,6 +1546,7 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
             where
                 T: de::DeserializeSeed<'de>,
             {
+                clear_ended_mapping_start();
                 let (is_end, defined_location) = {
                     let peeked = self.ev.peek()?;
                     match peeked {
@@ -1602,7 +1635,11 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
             garde,
             #[cfg(any(feature = "garde", feature = "validator"))]
             idx: 0,
-        })?;
+        });
+        // A visitor may stop before it reads the end, so the last element's ended mapping
+        // must not outlive the sequence.
+        clear_ended_mapping_start();
+        let result = result?;
         drain_remaining_sequence(self.ev)?;
         Ok(result)
     }
@@ -1653,6 +1690,7 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
                 where
                     K: de::DeserializeSeed<'de>,
                 {
+                    clear_ended_mapping_start();
                     Ok(None)
                 }
 
@@ -1687,9 +1725,11 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
         let child_cfg = self.cfg.enter_container(map_location)?;
         self.expect_map_start()?;
 
-        // Ensure "missing field" errors (which have no natural span) get attributed to the
+        // Ensure Serde's structural errors (which have no natural span) get attributed to the
         // current container.
         let _missing_field_guard = MissingFieldLocationGuard::new(map_reference_location);
+        // A missing field itself is reported at this mapping's start, as serde_yaml does.
+        let _mapping_start_guard = MappingStartGuard::new(map_location);
 
         #[cfg(any(feature = "garde", feature = "validator"))]
         if let Some(recorder) = self.garde.as_mut() {
@@ -1981,6 +2021,7 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
             where
                 K: de::DeserializeSeed<'de>,
             {
+                clear_ended_mapping_start();
                 let mut seed = Some(seed);
 
                 loop {

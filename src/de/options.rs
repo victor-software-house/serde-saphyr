@@ -271,11 +271,14 @@ pub struct Options {
     #[cfg(feature = "comments")]
     pub emit_comments: bool,
 
-    /// Enforce YAML indentation rules for flow collections (`[...]` and `{...}`).
+    /// Enforce YAML indentation rules for flow collections (`[...]` and `{...}`)
+    /// and scalar continuations.
     ///
     /// When enabled, flow entries, delimiters, and scalar continuation lines must be
-    /// indented beyond the enclosing block collection. Applies to included YAML as well.
-    /// Default: false (accept under-indented flow collections for compatibility).
+    /// indented beyond the enclosing block collection. Quoted scalar continuations
+    /// in block context must also be indented and cannot use tabs for indentation.
+    /// Applies to included YAML as well. Default: false (accept under-indented flow
+    /// collections and relaxed quoted scalar continuations for compatibility).
     ///
     /// Accepted with `strict_indentation: true`: entries and closing delimiters are
     /// indented beyond the enclosing block mapping.
@@ -316,6 +319,19 @@ pub struct Options {
     /// ```
     #[cfg_attr(feature = "serde_derived_types", serde(default))]
     pub strict_indentation: bool,
+
+    /// Treat a byte-order mark (U+FEFF) at the start of a token inside a document
+    /// as the start of a plain scalar, preserving it in the scalar's text.
+    ///
+    /// Default: false (report a parser error for such a BOM). When enabled, this
+    /// matches libyaml's behavior and applies to included YAML as well. A BOM in
+    /// a document prefix is still skipped. BOMs within an existing plain or quoted
+    /// scalar remain content in either mode.
+    ///
+    /// A preserved BOM is part of a mapping key, so `\u{FEFF}key` does not match
+    /// a struct field named `key`.
+    #[cfg_attr(feature = "serde_derived_types", serde(default))]
+    pub bom_inside_document_as_content: bool,
 
     /// Policy for duplicate keys.
     pub duplicate_keys: DuplicateKeyPolicy,
@@ -364,6 +380,19 @@ pub struct Options {
     /// are rejected for boolean targets and are not inferred as booleans.
     /// Default: false (accept YAML 1.1 boolean forms).
     pub strict_booleans: bool,
+    /// Preserve plain null-like scalars (`null`, `Null`, `NULL`, `~`, and empty)
+    /// as their text when deserializing directly into a string target.
+    ///
+    /// Applies to both mapping keys and values, including `String`, `&str`, and
+    /// `Cow<str>`. Borrowed targets retain the usual input borrowing requirements.
+    /// Default: false (reject null-like scalars for string targets).
+    ///
+    /// Explicit `!!null` tags remain errors for string targets. `Option<T>`, unit,
+    /// and implicit type inference (`deserialize_any`, including untyped values,
+    /// untagged enums, and flattened fields) retain their existing null semantics.
+    /// [`Self::no_schema`] still requires ambiguous plain strings to be quoted.
+    #[cfg_attr(feature = "serde_derived_types", serde(default))]
+    pub null_as_string: bool,
     /// When a field marked with the `!!binary` tag is deserialized into a `String`,
     /// `serde-saphyr` normally expects the value to be base64-encoded UTF-8.
     /// If you want to treat the value as a plain string and ignore the `!!binary` tag,
@@ -379,6 +408,8 @@ pub struct Options {
     /// unquoted strings. This flag is intended for teams that want to enforce
     /// compatibility with YAML parsers that infer types from unquoted values,
     /// requiring such strings to be explicitly quoted.
+    /// Signed NaN spellings such as `+.nan` and `-.nan` remain strings, matching
+    /// implicit inference, even though direct float targets accept them as NaN.
     /// The default is false (a number or boolean will be stored in the string
     /// field exactly as provided, without quoting).
     pub no_schema: bool,
@@ -551,6 +582,7 @@ impl Options {
             parser_options.emit_comments = self.emit_comments;
         }
         parser_options.strict_indentation = self.strict_indentation;
+        parser_options.bom_inside_document_as_content = self.bom_inside_document_as_content;
         parser_options
     }
 
@@ -739,6 +771,7 @@ impl Default for Options {
             #[cfg(feature = "comments")]
             emit_comments: true,
             strict_indentation: false,
+            bom_inside_document_as_content: false,
             duplicate_keys: DuplicateKeyPolicy::Error,
             merge_keys: MergeKeyPolicy::Merge,
             alias_limits: AliasLimits::default(),
@@ -746,6 +779,7 @@ impl Default for Options {
             leading_zero_numbers_as_strings: false,
             underscored_numbers_as_strings: false,
             strict_booleans: false,
+            null_as_string: false,
             angle_conversions: false,
             ignore_binary_tag_for_string: false,
             no_schema: false,
@@ -786,6 +820,10 @@ impl std::fmt::Debug for Options {
         debug.field("emit_comments", &self.emit_comments);
         debug
             .field("strict_indentation", &self.strict_indentation)
+            .field(
+                "bom_inside_document_as_content",
+                &self.bom_inside_document_as_content,
+            )
             .field("duplicate_keys", &self.duplicate_keys)
             .field("merge_keys", &self.merge_keys)
             .field("alias_limits", &self.alias_limits)
@@ -799,6 +837,7 @@ impl std::fmt::Debug for Options {
                 &self.underscored_numbers_as_strings,
             )
             .field("strict_booleans", &self.strict_booleans)
+            .field("null_as_string", &self.null_as_string)
             .field(
                 "ignore_binary_tag_for_string",
                 &self.ignore_binary_tag_for_string,
@@ -877,6 +916,7 @@ mod tests {
         #[cfg(feature = "comments")]
         assert!(opts.emit_comments);
         assert!(!opts.strict_indentation);
+        assert!(!opts.bom_inside_document_as_content);
         assert!(matches!(opts.duplicate_keys, DuplicateKeyPolicy::Error));
         assert!(matches!(opts.merge_keys, MergeKeyPolicy::Merge));
         assert_eq!(opts.alias_limits.max_total_replayed_events, 1_000_000);
@@ -884,6 +924,7 @@ mod tests {
         assert!(!opts.leading_zero_numbers_as_strings);
         assert!(!opts.underscored_numbers_as_strings);
         assert!(!opts.strict_booleans);
+        assert!(!opts.null_as_string);
         assert!(!opts.ignore_binary_tag_for_string);
         assert!(!opts.angle_conversions);
         assert!(!opts.no_schema);
@@ -922,6 +963,19 @@ mod tests {
 
     #[cfg(feature = "serde_derived_types")]
     #[test]
+    fn null_as_string_serde_roundtrip_and_missing_default() {
+        let options = crate::options! { null_as_string: true };
+        let mut json = serde_json::to_value(&options).unwrap();
+        let restored: Options = serde_json::from_value(json.clone()).unwrap();
+        assert!(restored.null_as_string);
+
+        json.as_object_mut().unwrap().remove("null_as_string");
+        let legacy: Options = serde_json::from_value(json).unwrap();
+        assert!(!legacy.null_as_string);
+    }
+
+    #[cfg(feature = "serde_derived_types")]
+    #[test]
     fn tagged_field_name_policy_serde_roundtrip_and_missing_default() {
         let options = crate::options! { reject_tagged_field_names: true };
         let mut json = serde_json::to_value(&options).unwrap();
@@ -946,6 +1000,21 @@ mod tests {
         json.as_object_mut().unwrap().remove("strict_indentation");
         let legacy: Options = serde_json::from_value(json).unwrap();
         assert!(!legacy.strict_indentation);
+    }
+
+    #[cfg(feature = "serde_derived_types")]
+    #[test]
+    fn bom_inside_document_serde_roundtrip_and_missing_default() {
+        let options = crate::options! { bom_inside_document_as_content: true };
+        let mut json = serde_json::to_value(&options).unwrap();
+        let restored: Options = serde_json::from_value(json.clone()).unwrap();
+        assert!(restored.bom_inside_document_as_content);
+
+        json.as_object_mut()
+            .unwrap()
+            .remove("bom_inside_document_as_content");
+        let legacy: Options = serde_json::from_value(json).unwrap();
+        assert!(!legacy.bom_inside_document_as_content);
     }
 
     #[cfg(feature = "serde_derived_types")]
@@ -977,6 +1046,7 @@ mod tests {
         #[cfg(feature = "comments")]
         assert!(debug_str.contains("emit_comments: true"));
         assert!(debug_str.contains("strict_indentation: false"));
+        assert!(debug_str.contains("bom_inside_document_as_content: false"));
         assert!(debug_str.contains("reject_unsupported_tags: false"));
         assert!(debug_str.contains("reject_tagged_field_names: false"));
         assert!(debug_str.contains("non_finite_float_policy: Default"));

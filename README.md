@@ -153,6 +153,14 @@ of complete `serde_yaml` compatibility. YAML requires unique mapping keys;
 
 #### Numeric-looking strings in untyped values
 
+Plain scalars with uppercase radix prefixes (`0X1F`, `0O17`, `0B101`, including
+optional `+` or `-` signs) are preserved as strings during implicit type inference.
+Lowercase prefixes still infer integers, including hexadecimal digits `A`–`F`.
+This also applies to untagged enums and flattened fields. Direct typed integer
+deserialization, explicit `!!int` tags, and mapping-key comparison retain their
+existing behavior. Lowercase binary notation (`0b101`) remains a supported extension
+to the YAML 1.2 Core schema.
+
 When migrating code that reads generic values such as `serde_json::Value`, enable
 either of these independent options to preserve numeric spellings as strings:
 
@@ -183,8 +191,9 @@ The options do not change [mapping-key comparison](#duplicate-keys): for example
 #### Null values for string fields
 
 For a field declared as `hi: String`, `serde_yaml` accepts the plain null forms below
-as their original text. `serde-saphyr` treats these forms as null and reports
-`Error::NullIntoString`. This also applies with the default `no_schema: false` setting.
+as their original text. By default, `serde-saphyr` treats these forms as null and reports
+`Error::NullIntoString`. This also applies with the default `no_schema: false` setting,
+and to string mapping keys.
 
 | YAML input | `serde_yaml` string value | `serde-saphyr` result |
 | --- | --- | --- |
@@ -199,6 +208,32 @@ Here, `hi:` supplies an empty mapping value, which is YAML null.
 - If text is intended, quote the value: `hi: ""`, `hi: "~"`, or `hi: "null"`.
   These produce `""`, `"~"`, and `"null"`, respectively. An explicit string tag also works,
   for example `hi: !!str null` produces `"null"`.
+
+To accept the original text of plain null-like scalars for string targets, enable
+`null_as_string` (default: `false`). It applies to both mapping keys and values,
+including `null`, `Null`, `NULL`, `~`, and empty scalars:
+
+```rust
+let options = serde_saphyr::options! {
+    null_as_string: true,
+};
+let values: std::collections::HashMap<String, String> =
+    serde_saphyr::from_str_with_options("null: ~\nempty:\n", options).unwrap();
+assert_eq!(values["null"], "~");
+assert_eq!(values["empty"], "");
+```
+
+This also supports `&str` and `Cow<str>`. Borrowing retains the usual input constraints:
+use an in-memory input such as `from_str_with_options` or `from_slice_with_options`,
+and `#[serde(borrow)]` on `Cow<str>` fields when borrowing is wanted.
+
+The option changes direct string deserialization only. `Option<T>` still receives
+`None`, and untyped values still infer null, including Serde's buffering for untagged
+enums and flattened fields. A `serde_json::Value` object can use `"null"` as a key
+because its keys deserialize as strings; null values inside it remain JSON null.
+Explicit `!!null` tags still reject string targets, and `no_schema: true` still requires
+quoting null-like strings. Mapping-key comparison and the skipping of null documents
+in multi-document APIs are unchanged.
 
 ### Migrating from 2.0
 
@@ -376,7 +411,7 @@ Adding or removing a single space in YAML indentation may result in a document t
 
 You can require the number of indentation columns to be consistent throughout the document, ensure it is even, or enforce that it is divisible by a specific number (for example, 4 or 6). Configure the desired policy using `Options`.
 
-Set `strict_indentation: true` in `options!` to enforce YAML indentation rules for flow collections (`[...]` and `{...}`), including their entries, delimiters, and multiline scalar content. This also applies to included YAML. The default is `false`, allowing under-indented flow collections for compatibility.
+Set `strict_indentation: true` in `options!` to enforce YAML indentation rules for flow collections (`[...]` and `{...}`), including their entries, delimiters, and multiline scalar content. It also rejects under-indented quoted scalar continuations in block context and tabs before quoted continuations. This also applies to included YAML. The default is `false`, allowing these forms for compatibility.
 
 ### Duplicate keys
 
@@ -402,7 +437,8 @@ Other capitalization, such as `tRuE`, remains a string during type inference and
 
 To address the “Norway problem,” the target Rust types serve as an explicit schema. Because the parser knows whether a field expects a string or a boolean, it can correctly accept `1.2` either as a number or as the string `"1.2"`, and interpret the common YAML boolean shorthands (`y`, `on`, `n`, `off`) as actual booleans when appropriate (can be disabled). Likewise, `0x2A` is parsed as a hexadecimal integer when the target field is numeric, and as a string when the target is `String`. As with [StrictYAML](https://hitchdev.com/strictyaml/why/implicit-typing-removed/), **serde-saphyr** uses the Rust type system as the schema for typed deserialization. Integer key comparison is an exception: [duplicate checking](#duplicate-keys) uses the integer's numeric meaning while preserving its original spelling for string targets.
 
-YAML null values are rejected for `String` fields. See
+YAML null values are rejected for string targets by default. Set `null_as_string: true`
+to accept plain null-like scalars as their text in string keys and values. See
 [null values for string fields](#null-values-for-string-fields) for the difference from
 `serde_yaml` and the available representations.
 
@@ -638,6 +674,12 @@ Overflowing literals such as `1e999` follow the same policy: `Reject` returns an
 `AsString` produces `".inf"`, and `PassThrough` sends infinity to the visitor. Untagged quoted
 scalars and `!!str` scalars remain strings. Direct `f32`/`f64` targets are unaffected: they accept
 YAML non-finite spellings and reject overflowing decimal literals.
+
+The YAML 1.2 Core schema allows a sign on `.inf` only, so plain `+.nan` and `-.nan` infer as
+strings under every policy. These spellings also remain valid unquoted string values and
+mapping keys with `no_schema: true`. Direct `f32`/`f64` targets and explicit `!!float` tags
+still read them as NaN. Explicit `!!float` scalars preserve the supplied NaN sign when
+deserialized as floats; direct untagged float targets keep their existing behavior.
 
 ### Borrowed string deserialization
 

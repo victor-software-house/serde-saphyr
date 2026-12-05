@@ -1,3 +1,5 @@
+#![cfg(feature = "deserialize")]
+
 //! Tests for [serde_saphyr::located::read].
 
 use serde_saphyr::located::{self, MappingNode, Node, ScalarNode, SequenceNode};
@@ -530,6 +532,7 @@ fn block_header_before_a_comment_that_mentions_another_header() {
 }
 
 /// The nodes of `node` and of everything beneath it.
+#[cfg(feature = "include")]
 fn descendants<'a>(node: &'a Node, found: &mut Vec<&'a Node>) {
     found.push(node);
     match node {
