@@ -6,6 +6,7 @@
 //! upstream `encoding_rs_io` to auto-detect and decode common Unicode encodings
 //! (BOM-aware), then buffering via `BufReader`.
 
+#[cfg(feature = "encoding")]
 use encoding_rs_io::DecodeReaderBytesBuilder;
 use granit_parser::{
     BorrowedInput, ErrorKind as ParserErrorKind, FallibleBufferedInput, Input, InputIoError,
@@ -101,11 +102,20 @@ pub struct ChunkedChars<R: Read> {
     max_bytes: Option<usize>,
     /// Running count of decoded bytes yielded so far across all readers sharing this budget.
     bytes_read: ReaderInputBytesRead,
-    /// The underlying reader that already yields UTF-8 bytes (typically a
-    /// `BufReader<DecodeReaderBytes<...>>`). It is read incrementally.
+    /// The underlying reader that yields UTF-8 bytes. It is read incrementally.
     reader: R,
     /// Prevent the source from being polled after EOF or its first error.
     finished: bool,
+    /// Whether the leading BOM check has run when the `encoding` feature is disabled.
+    #[cfg(not(feature = "encoding"))]
+    bom_checked: bool,
+    /// Unconsumed bytes peeked during the leading BOM check.
+    #[cfg(not(feature = "encoding"))]
+    pending: [u8; 4],
+    #[cfg(not(feature = "encoding"))]
+    pending_pos: u8,
+    #[cfg(not(feature = "encoding"))]
+    pending_len: u8,
 }
 
 impl<R: Read> ChunkedChars<R> {
@@ -115,7 +125,107 @@ impl<R: Read> ChunkedChars<R> {
             bytes_read,
             reader,
             finished: false,
+            #[cfg(not(feature = "encoding"))]
+            bom_checked: false,
+            #[cfg(not(feature = "encoding"))]
+            pending: [0u8; 4],
+            #[cfg(not(feature = "encoding"))]
+            pending_pos: 0,
+            #[cfg(not(feature = "encoding"))]
+            pending_len: 0,
         }
+    }
+
+    #[cfg(not(feature = "encoding"))]
+    fn buffer_pending(&mut self, bytes: &[u8]) {
+        self.pending[..bytes.len()].copy_from_slice(bytes);
+        self.pending_pos = 0;
+        self.pending_len = bytes.len() as u8;
+    }
+
+    #[cfg(not(feature = "encoding"))]
+    fn read_raw_byte(&mut self) -> Result<Option<u8>, ParserErrorKind> {
+        let mut byte = [0u8; 1];
+        loop {
+            match self.reader.read(&mut byte) {
+                Ok(0) => return Ok(None),
+                Ok(_) => return Ok(Some(byte[0])),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => {
+                    return Err(ParserErrorKind::InputIo {
+                        error: InputIoError::from(error),
+                    });
+                }
+            }
+        }
+    }
+
+    #[cfg(not(feature = "encoding"))]
+    fn next_byte(&mut self) -> Result<Option<u8>, ParserErrorKind> {
+        if self.pending_pos < self.pending_len {
+            let byte = self.pending[usize::from(self.pending_pos)];
+            self.pending_pos += 1;
+            return Ok(Some(byte));
+        }
+        self.read_raw_byte()
+    }
+
+    #[cfg(not(feature = "encoding"))]
+    fn sniff_bom(&mut self) -> Result<(), ParserErrorKind> {
+        self.bom_checked = true;
+        let Some(b0) = self.read_raw_byte()? else {
+            return Ok(());
+        };
+        match b0 {
+            0xEF => match self.read_raw_byte()? {
+                None => self.buffer_pending(&[0xEF]),
+                Some(0xBB) => match self.read_raw_byte()? {
+                    None => self.buffer_pending(&[0xEF, 0xBB]),
+                    Some(0xBF) => {}
+                    Some(b2) => self.buffer_pending(&[0xEF, 0xBB, b2]),
+                },
+                Some(b1) => self.buffer_pending(&[0xEF, b1]),
+            },
+            0xFF => match self.read_raw_byte()? {
+                None => self.buffer_pending(&[0xFF]),
+                Some(0xFE) => {
+                    return Err(ParserErrorKind::InputDecoding {
+                        message: "UTF-16/UTF-32 BOM input requires the `encoding` feature"
+                            .to_owned(),
+                    });
+                }
+                Some(b1) => self.buffer_pending(&[0xFF, b1]),
+            },
+            0xFE => match self.read_raw_byte()? {
+                None => self.buffer_pending(&[0xFE]),
+                Some(0xFF) => {
+                    return Err(ParserErrorKind::InputDecoding {
+                        message: "UTF-16BE BOM input requires the `encoding` feature".to_owned(),
+                    });
+                }
+                Some(b1) => self.buffer_pending(&[0xFE, b1]),
+            },
+            0x00 => match self.read_raw_byte()? {
+                None => self.buffer_pending(&[0x00]),
+                Some(0x00) => match self.read_raw_byte()? {
+                    None => self.buffer_pending(&[0x00, 0x00]),
+                    Some(0xFE) => match self.read_raw_byte()? {
+                        None => self.buffer_pending(&[0x00, 0x00, 0xFE]),
+                        Some(0xFF) => {
+                            return Err(ParserErrorKind::InputDecoding {
+                                message: "UTF-32BE BOM input requires the `encoding` feature"
+                                    .to_owned(),
+                            });
+                        }
+                        Some(b3) => self.buffer_pending(&[0x00, 0x00, 0xFE, b3]),
+                    },
+                    Some(b2) => self.buffer_pending(&[0x00, 0x00, b2]),
+                },
+                Some(b1) => self.buffer_pending(&[0x00, b1]),
+            },
+            other => self.buffer_pending(&[other]),
+        }
+        Ok(())
     }
 }
 
@@ -128,9 +238,18 @@ impl<R: Read> Iterator for ChunkedChars<R> {
             return None;
         }
 
+        #[cfg(not(feature = "encoding"))]
+        if !self.bom_checked
+            && let Err(error) = self.sniff_bom()
+        {
+            self.finished = true;
+            return Some(Err(error));
+        }
+
         // Read exactly one UTF-8 codepoint (1..=4 bytes) from the underlying reader.
         // No internal buffering: rely on the outer BufReader and decoder.
         let mut buf = [0u8; 4];
+        #[cfg(feature = "encoding")]
         let first = loop {
             match self.reader.read(&mut buf[..1]) {
                 Ok(0) => {
@@ -147,6 +266,21 @@ impl<R: Read> Iterator for ChunkedChars<R> {
                         error: InputIoError::from(error),
                     }));
                 }
+            }
+        };
+        #[cfg(not(feature = "encoding"))]
+        let first = match self.next_byte() {
+            Ok(Some(byte)) => {
+                buf[0] = byte;
+                byte
+            }
+            Ok(None) => {
+                self.finished = true;
+                return None;
+            }
+            Err(error) => {
+                self.finished = true;
+                return Some(Err(error));
             }
         };
 
@@ -166,24 +300,43 @@ impl<R: Read> Iterator for ChunkedChars<R> {
         };
 
         if needed > 1 {
-            let mut read = 0;
-            while read < needed - 1 {
-                match self.reader.read(&mut buf[1 + read..needed]) {
-                    Ok(0) => {
+            #[cfg(feature = "encoding")]
+            {
+                let mut read = 0;
+                while read < needed - 1 {
+                    match self.reader.read(&mut buf[1 + read..needed]) {
+                        Ok(0) => {
+                            self.finished = true;
+                            return Some(Err(ParserErrorKind::InputDecoding {
+                                message: "unexpected EOF in middle of UTF-8 codepoint".to_owned(),
+                            }));
+                        }
+                        Ok(n) => read += n,
+                        Err(e) => {
+                            if e.kind() == io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            self.finished = true;
+                            return Some(Err(ParserErrorKind::InputIo {
+                                error: InputIoError::from(e),
+                            }));
+                        }
+                    }
+                }
+            }
+            #[cfg(not(feature = "encoding"))]
+            for slot in &mut buf[1..needed] {
+                match self.next_byte() {
+                    Ok(Some(byte)) => *slot = byte,
+                    Ok(None) => {
                         self.finished = true;
                         return Some(Err(ParserErrorKind::InputDecoding {
                             message: "unexpected EOF in middle of UTF-8 codepoint".to_owned(),
                         }));
                     }
-                    Ok(n) => read += n,
-                    Err(e) => {
-                        if e.kind() == io::ErrorKind::Interrupted {
-                            continue;
-                        }
+                    Err(error) => {
                         self.finished = true;
-                        return Some(Err(ParserErrorKind::InputIo {
-                            error: InputIoError::from(e),
-                        }));
+                        return Some(Err(error));
                     }
                 }
             }
@@ -236,13 +389,19 @@ pub fn buffered_input_from_reader_with_limit_shared<'a, R: Read + 'a>(
     max_bytes: Option<usize>,
     bytes_read: ReaderInputBytesRead,
 ) -> ReaderInput<'a> {
-    // Auto-detect encoding (BOM or guess), decode to UTF-8 on the fly.
-    let decoder = DecodeReaderBytesBuilder::new()
-        .encoding(None) // None = sniff BOM / use heuristics; set Some(encoding) to force
-        .bom_override(true)
-        .build(reader);
+    #[cfg(feature = "encoding")]
+    let decoded: DynReader<'a> = {
+        // Auto-detect encoding (BOM or guess), decode to UTF-8 on the fly.
+        let decoder = DecodeReaderBytesBuilder::new()
+            .encoding(None) // None = sniff BOM / use heuristics; set Some(encoding) to force
+            .bom_override(true)
+            .build(reader);
+        Box::new(decoder)
+    };
+    #[cfg(not(feature = "encoding"))]
+    let decoded: DynReader<'a> = Box::new(reader);
 
-    let br = BufReader::new(Box::new(decoder) as DynReader<'a>);
+    let br = BufReader::new(decoded);
     let char_iter = ChunkedChars::new(br, max_bytes, bytes_read);
     ReaderInput::new(FallibleBufferedInput::new(char_iter))
 }
@@ -397,9 +556,18 @@ mod tests {
     #[test]
     fn buffered_input_supports_utf8_and_utf16_reader_inputs() {
         let yaml = "---\n[foo, bar]\n";
+        #[cfg(feature = "encoding")]
         let cases = [
             ("utf-16le with bom", encode_utf16(yaml, false)),
             ("utf-16be with bom", encode_utf16(yaml, true)),
+            ("utf-8 without bom", yaml.as_bytes().to_vec()),
+            (
+                "utf-8 with bom",
+                [b"\xEF\xBB\xBF".as_slice(), yaml.as_bytes()].concat(),
+            ),
+        ];
+        #[cfg(not(feature = "encoding"))]
+        let cases = [
             ("utf-8 without bom", yaml.as_bytes().to_vec()),
             (
                 "utf-8 with bom",
@@ -414,6 +582,38 @@ mod tests {
                 "{label}: expected scalar elements 'foo' and 'bar', got {:?}",
                 scalars
             );
+        }
+
+        #[cfg(not(feature = "encoding"))]
+        {
+            for (label, bytes) in [
+                ("utf-16le with bom", encode_utf16(yaml, false)),
+                ("utf-16be with bom", encode_utf16(yaml, true)),
+                (
+                    "utf-32be with bom",
+                    [b"\x00\x00\xFE\xFF".as_slice(), b"\x00\x00\x00a"].concat(),
+                ),
+            ] {
+                let err = crate::from_reader::<_, Vec<String>>(Cursor::new(bytes))
+                    .expect_err("non-UTF-8 BOM should fail when encoding feature is disabled");
+                let crate::Error::IOError { cause } = err.without_snippet() else {
+                    panic!("{label}: expected IOError, got: {err:?}");
+                };
+                assert_eq!(
+                    cause.kind(),
+                    std::io::ErrorKind::InvalidData,
+                    "{label}: {cause}"
+                );
+                assert!(
+                    cause.to_string().contains("encoding"),
+                    "{label}: expected error mentioning `encoding` feature, got: {cause}"
+                );
+            }
+
+            // A 3-byte UTF-8 character starting with 0xEF must not be confused with a BOM.
+            let fullwidth = "\u{FF01}\n";
+            let parsed: String = crate::from_reader(Cursor::new(fullwidth.as_bytes())).unwrap();
+            assert_eq!(parsed, "\u{FF01}");
         }
     }
 
