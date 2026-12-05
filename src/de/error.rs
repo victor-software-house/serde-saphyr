@@ -804,6 +804,77 @@ thread_local! {
     static MISSING_FIELD_FALLBACK: Cell<Option<Location>> = const { Cell::new(None) };
 }
 
+// The start of the mapping being deserialized. A missing field is reported here, as
+// serde_yaml does: the first key of a block mapping, or the `{` of a flow mapping. Set by
+// [`MappingStartGuard`] when a mapping is entered and restored when it is left, so a nested
+// mapping does not leak its start into the enclosing one.
+thread_local! {
+    static MAPPING_START: Cell<Option<Location>> = const { Cell::new(None) };
+}
+
+// The start of a mapping that has just ended, kept until the enclosing container reads on.
+// Serde buffers an internally tagged enum's mapping and builds the variant only after
+// `deserialize_map` has returned, so its missing field is raised after the mapping ended,
+// when [`MAPPING_START`] already holds the enclosing mapping's start.
+//
+// At the document root this remains available until the root Deserialize call returns.
+thread_local! {
+    static ENDED_MAPPING_START: Cell<Option<Location>> = const { Cell::new(None) };
+}
+
+/// Isolate Serde's error locations when a visitor starts another YAML document on this thread.
+pub(crate) struct DocumentLocationGuard {
+    fallback: Option<Location>,
+    mapping_start: Option<Location>,
+    ended_mapping_start: Option<Location>,
+}
+
+impl DocumentLocationGuard {
+    pub(crate) fn enter() -> Self {
+        Self {
+            fallback: MISSING_FIELD_FALLBACK.take(),
+            mapping_start: MAPPING_START.take(),
+            ended_mapping_start: ENDED_MAPPING_START.take(),
+        }
+    }
+}
+
+impl Drop for DocumentLocationGuard {
+    fn drop(&mut self) {
+        MISSING_FIELD_FALLBACK.set(self.fallback);
+        MAPPING_START.set(self.mapping_start);
+        ENDED_MAPPING_START.set(self.ended_mapping_start);
+    }
+}
+
+/// Restore the enclosing mapping on drop and retain this mapping's start for buffered visitors.
+pub(crate) struct MappingStartGuard {
+    start: Location,
+    prev: Option<Location>,
+}
+
+impl MappingStartGuard {
+    pub(crate) fn new(start: Location) -> Self {
+        ENDED_MAPPING_START.with(|c| c.set(None));
+        let prev = MAPPING_START.with(|c| c.replace(Some(start)));
+        Self { start, prev }
+    }
+}
+
+impl Drop for MappingStartGuard {
+    fn drop(&mut self) {
+        MAPPING_START.with(|c| c.set(self.prev));
+        ENDED_MAPPING_START.set(Some(self.start));
+    }
+}
+
+/// Called when a mapping or sequence reads its next key or element, and when a sequence
+/// ends. A mapping that ended before that point is complete, so a missing field raised later
+/// belongs to the container that read on, not to the ended mapping.
+pub(crate) fn clear_ended_mapping_start() {
+    ENDED_MAPPING_START.with(|c| c.set(None));
+}
+
 /// RAII guard for [`MISSING_FIELD_FALLBACK`]. Saves the previous value on creation,
 /// restores it on drop.
 pub(crate) struct MissingFieldLocationGuard {
@@ -2798,10 +2869,15 @@ impl de::Error for Error {
     #[cold]
     #[inline(never)]
     fn missing_field(field: &'static str) -> Self {
-        maybe_attach_fallback_location(Error::SerdeMissingField {
+        let error = Error::SerdeMissingField {
             field,
             location: Location::UNKNOWN,
-        })
+        };
+        let ended = ENDED_MAPPING_START.with(std::cell::Cell::get);
+        match ended.or_else(|| MAPPING_START.with(std::cell::Cell::get)) {
+            Some(start) if start != Location::UNKNOWN => error.with_location(start),
+            _ => maybe_attach_fallback_location(error),
+        }
     }
 }
 
