@@ -29,7 +29,7 @@ use super::properties::{interpolate_compose_style_with_limits, is_sole_unset_ref
 use super::properties_redaction::{
     ScalarRedactionCtx, ScalarRedactionGuard, with_interp_redaction_scope,
 };
-use super::scalars::{self, Inferred, Plan, TextRefusal};
+use super::scalars::{self, AnyInferred, Plan, TextRefusal};
 use super::spanned_deser;
 use super::tagged_deser;
 use super::tags::SfTag;
@@ -887,7 +887,7 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
                 return visitor.visit_unit();
             }
             let view = self.take_scalar_view()?;
-            let inferred = scalars::infer(
+            let inferred = scalars::infer_any(
                 &self.cfg,
                 view.effective,
                 &view.raw,
@@ -896,13 +896,15 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
                 view.location,
             )?;
             return match inferred {
-                Inferred::Null => visitor.visit_unit(),
-                Inferred::Bool(value) => visitor.visit_bool(value),
-                Inferred::Signed(value) => visitor.visit_i64(value),
-                Inferred::Unsigned(value) => visitor.visit_u64(value),
-                Inferred::Float(value) => visitor.visit_f64(value),
-                Inferred::String(Cow::Borrowed(value)) => visitor.visit_borrowed_str(value),
-                Inferred::String(Cow::Owned(value)) => visitor.visit_string(value),
+                AnyInferred::Null => visitor.visit_unit(),
+                AnyInferred::Bool(value) => visitor.visit_bool(value),
+                AnyInferred::Signed(value) => visitor.visit_i64(value),
+                AnyInferred::Unsigned(value) => visitor.visit_u64(value),
+                AnyInferred::Signed128(value) => visitor.visit_i128(value),
+                AnyInferred::Unsigned128(value) => visitor.visit_u128(value),
+                AnyInferred::Float(value) => visitor.visit_f64(value),
+                AnyInferred::String(Cow::Borrowed(value)) => visitor.visit_borrowed_str(value),
+                AnyInferred::String(Cow::Owned(value)) => visitor.visit_string(value),
             };
         }
 
