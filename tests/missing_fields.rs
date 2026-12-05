@@ -16,13 +16,21 @@ struct Root {
 
 #[track_caller]
 fn assert_has_snippet(rendered: &str) {
+    #[cfg(feature = "snippets")]
+    {
+        assert!(
+            rendered.contains(" -->"),
+            "expected snippet header, got: {rendered}"
+        );
+        assert!(
+            rendered.contains('^'),
+            "expected span marker in snippet, got: {rendered}"
+        );
+    }
+    #[cfg(not(feature = "snippets"))]
     assert!(
-        rendered.contains(" -->"),
-        "expected snippet header, got: {rendered}"
-    );
-    assert!(
-        rendered.contains('^'),
-        "expected span marker in snippet, got: {rendered}"
+        rendered.contains("at line "),
+        "expected plain location fallback, got: {rendered}"
     );
 }
 

@@ -19,14 +19,17 @@ fn unknown_field_error_has_location_and_renders_snippet() {
         rendered.contains("unknown field"),
         "expected unknown-field error, got: {rendered}"
     );
-    assert!(
-        rendered.contains(" -->"),
-        "expected snippet header, got: {rendered}"
-    );
-    assert!(
-        rendered.contains('^'),
-        "expected span marker in snippet, got: {rendered}"
-    );
+    #[cfg(feature = "snippets")]
+    {
+        assert!(
+            rendered.contains(" -->"),
+            "expected snippet header, got: {rendered}"
+        );
+        assert!(
+            rendered.contains('^'),
+            "expected span marker in snippet, got: {rendered}"
+        );
+    }
 }
 
 #[test]
@@ -47,14 +50,17 @@ fn plain_string_into_int_error_has_location_and_renders_snippet() {
         rendered.contains("i32") || rendered.contains("integer") || rendered.contains("invalid"),
         "expected integer parse/type error, got: {rendered}"
     );
-    assert!(
-        rendered.contains(" -->"),
-        "expected snippet header, got: {rendered}"
-    );
-    assert!(
-        rendered.contains('^'),
-        "expected span marker in snippet, got: {rendered}"
-    );
+    #[cfg(feature = "snippets")]
+    {
+        assert!(
+            rendered.contains(" -->"),
+            "expected snippet header, got: {rendered}"
+        );
+        assert!(
+            rendered.contains('^'),
+            "expected span marker in snippet, got: {rendered}"
+        );
+    }
 }
 
 /// A collection where a borrowed `&str` is expected (a value, or a complex mapping key read into

@@ -36,8 +36,14 @@ packages:
         rendered.contains("unknown field `alia`"),
         "unexpected error output:\n{rendered}"
     );
+    #[cfg(feature = "snippets")]
     assert!(
         rendered.contains("--> <input>:8:4"),
+        "unexpected error output:\n{rendered}"
+    );
+    #[cfg(not(feature = "snippets"))]
+    assert!(
+        rendered.contains("line 8, column 4"),
         "unexpected error output:\n{rendered}"
     );
 }

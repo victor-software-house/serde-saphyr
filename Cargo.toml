@@ -34,17 +34,20 @@ miette = { version = "7", optional = true, features = ["fancy"] }
 validator = { version = ">= 0.11, < 0.22", optional = true, features = ["derive"] }
 
 [features]
-default = ["serialize", "deserialize", "comments"]
+default = ["serialize", "deserialize", "comments", "snippets"]
 
 # Enables comment capture and emission, including Commented<T> and comment options.
 # The weak dependency feature keeps serialize-only builds independent of the parser.
 comments = ["granit-parser?/comments"]
 
+# Enables rustc-style annotated source snippet rendering via `annotate-snippets`.
+snippets = ["dep:annotate-snippets"]
+
 # Enables YAML serialization APIs.
 serialize = ["dep:base64", "dep:num-traits", "dep:zmij", "dep:nohash-hasher"]
 
 # Enables YAML deserialization APIs.
-deserialize = ["dep:num-traits", "dep:annotate-snippets", "dep:granit-parser", "dep:smallvec", "dep:encoding_rs_io"]
+deserialize = ["dep:num-traits", "dep:granit-parser", "dep:smallvec", "dep:encoding_rs_io"]
 
 # Enables Serde Serialize/Deserialize impls for serde-saphyr's own configuration,
 # budget, and report types. Disabled by default to avoid compiling serde_derive.
@@ -189,7 +192,7 @@ required-features = ["serialize", "deserialize"]
 
 [[example]]
 name = "render_with_snippet"
-required-features = ["serialize", "deserialize"]
+required-features = ["serialize", "deserialize", "snippets"]
 
 [[example]]
 name = "serde_ignored"

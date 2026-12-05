@@ -108,7 +108,7 @@ struct Config {
     foo: Foo,
 }
 
-#[cfg(feature = "include")]
+#[cfg(all(feature = "include", feature = "snippets"))]
 fn nested_include_options(bar_source: &'static str) -> Options {
     serde_saphyr::options! {}.with_include_resolver(
         move |req: serde_saphyr::IncludeRequest| -> Result<ResolvedInclude, IncludeResolveError> {
@@ -132,7 +132,7 @@ fn nested_include_options(bar_source: &'static str) -> Options {
     )
 }
 
-#[cfg(feature = "include")]
+#[cfg(all(feature = "include", any(feature = "snippets", feature = "miette")))]
 fn nested_scalar_include_options(bar_source: &'static str) -> Options {
     serde_saphyr::options! {}.with_include_resolver(
         move |req: serde_saphyr::IncludeRequest| -> Result<ResolvedInclude, IncludeResolveError> {
@@ -156,7 +156,7 @@ fn nested_scalar_include_options(bar_source: &'static str) -> Options {
     )
 }
 
-#[cfg(feature = "include")]
+#[cfg(all(feature = "include", feature = "snippets"))]
 #[test]
 fn test_error_chain() {
     let yaml = "foo: !include foo.yaml\n";
@@ -171,7 +171,7 @@ fn test_error_chain() {
     assert!(err_msg.contains("foo.yaml"));
 }
 
-#[cfg(feature = "include")]
+#[cfg(all(feature = "include", feature = "snippets"))]
 #[test]
 fn test_included_yaml_syntax_error_renders_included_snippet() {
     let yaml = "foo: !include foo.yaml\n";
@@ -194,7 +194,7 @@ fn test_included_yaml_syntax_error_renders_included_snippet() {
     );
 }
 
-#[cfg(feature = "include")]
+#[cfg(all(feature = "include", feature = "snippets"))]
 #[test]
 fn test_included_validation_error_renders_included_snippet() {
     let yaml = "foo: !include foo.yaml\n";

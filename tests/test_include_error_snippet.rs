@@ -1,5 +1,9 @@
-#![cfg(all(feature = "serialize", feature = "deserialize"))]
-#![cfg(feature = "include")]
+#![cfg(all(
+    feature = "serialize",
+    feature = "deserialize",
+    feature = "include",
+    feature = "snippets"
+))]
 
 use serde::Deserialize;
 use serde_saphyr::{
