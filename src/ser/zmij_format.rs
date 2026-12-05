@@ -1,11 +1,11 @@
+use crate::parse_scalars::YamlFloat;
 use crate::ser;
-use num_traits::float::FloatCore;
 /// Format as float string, make changes to be sure valid YAML float (zmij may render 4e-6 and not 4.0e-6)
 use std::fmt::Write;
 use zmij::Float;
 
 /// Format as float string, make changes to be sure valid YAML float
-pub(crate) fn push_float_string<F: Float + FloatCore>(target: &mut String, f: F) {
+pub(crate) fn push_float_string<F: Float + YamlFloat>(target: &mut String, f: F) {
     if f.is_nan() {
         target.push_str(".nan");
     } else if f.is_infinite() {
@@ -52,7 +52,7 @@ pub(crate) fn push_float_string<F: Float + FloatCore>(target: &mut String, f: F)
 }
 
 /// Format as float string, make changes to be sure valid YAML float
-pub(crate) fn write_float_string<F: Float + FloatCore, W: Write>(
+pub(crate) fn write_float_string<F: Float + YamlFloat, W: Write>(
     target: &mut W,
     f: F,
 ) -> ser::Result<()> {
